@@ -1,0 +1,9 @@
+{
+  "name": "Sudoku Manager",
+  "short_name": "Sudoku",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#f4f1fb",
+  "theme_color": "#5b3cc4",
+  "icons": [{ "src": "icon-180.png", "sizes": "180x180", "type": "image/png" }]
+}

@@ -1,0 +1,848 @@
+/* Sudoku Checker: the screens. Plain ES5 for old iPads / Fire tablets. */
+(function () {
+  'use strict';
+
+  var V = window.SudokuVision, L = window.SudokuLogic, P = window.SudokuPipeline;
+  var reader = window.SudokuDigits.create(window.SUDOKU_MODEL);
+  var MAX_PHOTO = 1600; // longest side we keep from a photo
+
+  var store = {
+    get: function (k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } },
+    set: function (k, v) { try { window.localStorage.setItem(k, v); } catch (e) { /* private mode */ } }
+  };
+  reader.importTaught(store.get('taught'));
+
+  function $(id) { return document.getElementById(id); }
+  function show(id) {
+    var s = document.querySelectorAll('.screen');
+    for (var i = 0; i < s.length; i++) s[i].className = s[i].id === id ? 'screen on' : 'screen';
+    window.scrollTo(0, 0);
+  }
+  function busy(on, text) {
+    $('busy').className = on ? 'on' : '';
+    if (text) $('busy').innerHTML = text;
+  }
+  function later(fn) { setTimeout(fn, 30); }
+
+  // ------------------------------------------------------------ state
+  var S = {
+    photo: null,      // {data,width,height} of the photo (scaled)
+    photoCanvas: null,
+    corners: null,
+    warped: null,
+    board: null,      // from vision: n, br, bc, cells[{digit, feature, ...}]
+    values: null,     // current numbers (after user fixes)
+    pinned: null,
+    edited: null,     // cells the user changed
+    report: null,
+    altIndex: 0,
+    view: 'clean',
+    colors: null,     // colour groups
+    startGroup: -1,   // which colour group is the puzzle's starting numbers
+    checkAnswer: false,
+    protect: store.get('protect') !== 'no', // take off as few starting pieces as possible
+    goal: 'check',    // 'check' or 'solve' (D26)
+    solution: null    // when solving: the finished board shown
+  };
+
+  // ------------------------------------------------------------ home
+  $('goCheck').onclick = function () { setGoal('check'); show('check'); };
+  $('goSolve').onclick = function () { setGoal('solve'); show('check'); };
+  // Check and Solve share the camera screens; the goal decides the result.
+  function setGoal(g) {
+    S.goal = g;
+    $('checkTitle').innerHTML = g === 'solve' ? 'Solve a puzzle' : 'Check a puzzle';
+  }
+  $('goMake').onclick = function () { showMake(); };
+  $('checkBack').onclick = function () { show('home'); };
+
+  // ------------------------------------------------------------ check
+  $('taughtInfo').innerHTML = reader.taughtCount() ?
+    'Remembers ' + reader.taughtCount() + ' number(s) you fixed. <a href="#" id="forget">Forget them</a>' : '';
+  document.addEventListener('click', function (e) {
+    if (e.target && e.target.id === 'forget') {
+      e.preventDefault();
+      reader.forget(); store.set('taught', ''); $('taughtInfo').innerHTML = 'Forgotten.';
+    }
+  });
+  var saved = store.get('size');
+  if (saved) $('sizeSel').value = saved;
+  $('sizeSel').onchange = function () { store.set('size', this.value); };
+  if (store.get('mode')) $('modeSel').value = store.get('mode');
+  $('modeSel').onchange = function () { store.set('mode', this.value); };
+
+  function readOpts(extra) {
+    var n = $('sizeSel').value === 'auto' ? 9 : +$('sizeSel').value, pal = null;
+    try { pal = JSON.parse(store.get('palette' + n) || 'null'); } catch (e) { pal = null; }
+    var o = { size: $('sizeSel').value, mode: $('modeSel').value, palette: pal };
+    for (var k in extra) if (extra.hasOwnProperty(k)) o[k] = extra[k];
+    return o;
+  }
+
+  function onFile(input) {
+    var f = input.files && input.files[0];
+    input.value = '';
+    if (!f) return;
+    $('homeMsg').innerHTML = '';
+    busy(true, 'Looking at the board…');
+    loadImageFile(f, function (err, canvas) {
+      if (err) { busy(false); show('check'); $('homeMsg').innerHTML = 'Could not open that picture.'; return; }
+      later(function () { usePhoto(canvas, null); });
+    });
+  }
+  $('photoInput').onchange = function () { onFile(this); };
+  $('pickInput').onchange = function () { onFile(this); };
+  $('retakeInput').onchange = function () { onFile(this); };
+  $('cornersRetake').onchange = function () { onFile(this); };
+
+  /* Load a photo file into a canvas no bigger than MAX_PHOTO, upright. */
+  function loadImageFile(file, cb) {
+    var url = (window.URL || window.webkitURL).createObjectURL(file);
+    var img = new Image();
+    img.onload = function () {
+      readOrientation(file, function (orient) {
+        // Newer browsers turn photos upright by themselves; old ones don't.
+        var auto = window.CSS && CSS.supports && CSS.supports('image-orientation', 'from-image');
+        if (auto) orient = 1;
+        var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+        var f = Math.min(1, MAX_PHOTO / Math.max(w, h));
+        var cw = Math.round(w * f), ch = Math.round(h * f);
+        var swap = orient >= 5 && orient <= 8;
+        var c = document.createElement('canvas');
+        c.width = swap ? ch : cw; c.height = swap ? cw : ch;
+        var ctx = c.getContext('2d');
+        switch (orient) {
+          case 3: ctx.transform(-1, 0, 0, -1, cw, ch); break;
+          case 6: ctx.transform(0, 1, -1, 0, ch, 0); break;
+          case 8: ctx.transform(0, -1, 1, 0, 0, cw); break;
+          default: break;
+        }
+        ctx.drawImage(img, 0, 0, cw, ch);
+        (window.URL || window.webkitURL).revokeObjectURL(url);
+        cb(null, c);
+      });
+    };
+    img.onerror = function () { cb(new Error('bad image')); };
+    img.src = url;
+  }
+
+  /* EXIF orientation from a JPEG (1 = normal). */
+  function readOrientation(file, cb) {
+    if (!window.FileReader || !file.slice) { cb(1); return; }
+    var fr = new FileReader();
+    fr.onload = function () {
+      try {
+        var v = new DataView(fr.result);
+        if (v.getUint16(0) !== 0xFFD8) { cb(1); return; }
+        var off = 2;
+        while (off < v.byteLength - 4) {
+          var marker = v.getUint16(off);
+          if (marker === 0xFFE1) {
+            if (v.getUint32(off + 4) !== 0x45786966) break;
+            var t = off + 10, little = v.getUint16(t) === 0x4949;
+            var ifd = t + v.getUint32(t + 4, little), n = v.getUint16(ifd, little);
+            for (var i = 0; i < n; i++) {
+              var e = ifd + 2 + i * 12;
+              if (v.getUint16(e, little) === 0x0112) { cb(v.getUint16(e + 8, little)); return; }
+            }
+            break;
+          }
+          if ((marker & 0xFF00) !== 0xFF00) break;
+          off += 2 + v.getUint16(off + 2);
+        }
+      } catch (err) { /* fall through */ }
+      cb(1);
+    };
+    fr.onerror = function () { cb(1); };
+    fr.readAsArrayBuffer(file.slice(0, 128 * 1024));
+  }
+
+  function canvasImage(c) {
+    var d = c.getContext('2d').getImageData(0, 0, c.width, c.height);
+    return { data: d.data, width: c.width, height: c.height };
+  }
+
+  function usePhoto(canvas, corners) {
+    S.photoCanvas = canvas;
+    S.photo = canvasImage(canvas);
+    var res = P.readPhoto(S.photo, reader, readOpts({ corners: corners || null, autoTurn: !corners }));
+    busy(false);
+    S.found = !res.error;
+    if (res.error) {
+      // Couldn't find it: let them place the corners by hand, or take another.
+      var w = S.photo.width, h = S.photo.height, m = Math.min(w, h) * 0.15;
+      S.corners = [[m, m], [w - m, m], [w - m, h - m], [m, h - m]];
+      startCorners('I couldn\'t find the grid. Take another picture of the <b>whole</b> board, or <b>drag the 4 dots</b> onto its outside corners.');
+      return;
+    }
+    S.corners = res.corners;
+    S.warped = res.warped;
+    S.shot = null;
+    S.sent = false;
+    setBoard(res.board);
+    show('result');
+  }
+
+  function setBoard(board) {
+    S.board = board;
+    var N = board.n * board.n;
+    S.values = []; S.pinned = []; S.edited = [];
+    for (var i = 0; i < N; i++) { S.values.push(board.cells[i].digit || 0); S.pinned.push(false); S.edited.push(false); }
+    S.colors = board.colorMode ? null : V.colorGroups(board.cells, board.br, board.bc);
+    if (board.colorMode) {
+      // A fairly full colour board teaches the palette for next time.
+      var filled = 0;
+      for (i = 0; i < N; i++) if (S.values[i]) filled++;
+      if (filled >= N * 0.5 && board.palette.length === board.n) store.set('palette' + board.n, JSON.stringify(board.palette));
+    }
+    S.startGroup = -1;
+    if (S.colors) S.startGroup = guessStartGroup();
+    S.altIndex = 0;
+    analyze();
+  }
+
+  /* Which colour group is the starting numbers: the one nearest the colour
+   * the user picked before, else the more purple one. */
+  function hue(rgb) {
+    var r = rgb[0] / 255, g = rgb[1] / 255, b = rgb[2] / 255;
+    var mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn, h = 0;
+    if (!d) return 0;
+    if (mx === r) h = ((g - b) / d) % 6; else if (mx === g) h = (b - r) / d + 2; else h = (r - g) / d + 4;
+    h *= 60; if (h < 0) h += 360;
+    return h;
+  }
+  function hueDist(a, b) { var d = Math.abs(a - b) % 360; return d > 180 ? 360 - d : d; }
+  /* The colour that tells the two groups apart: the squares' colour (blue vs
+   * purple squares) or the ink's, whichever differs more between them. */
+  function telltale(g) {
+    var c = S.colors;
+    var dp = hueDist(hue(c.papers[0]), hue(c.papers[1])) * sat(c.papers[0]) * sat(c.papers[1]);
+    var di = hueDist(hue(c.colors[0]), hue(c.colors[1])) * sat(c.colors[0]) * sat(c.colors[1]);
+    return dp >= di ? c.papers[g] : c.colors[g];
+  }
+  function sat(rgb) { var mx = Math.max(rgb[0], rgb[1], rgb[2]), mn = Math.min(rgb[0], rgb[1], rgb[2]); return mx ? (mx - mn) / mx : 0; }
+  function guessStartGroup() {
+    var pref = store.get('startHue');
+    if (pref === 'none') return -1;
+    var target = pref ? +pref : 285; // purple
+    var h0 = hue(telltale(0)), h1 = hue(telltale(1));
+    return hueDist(h0, target) <= hueDist(h1, target) ? 0 : 1;
+  }
+
+  // ------------------------------------------------------------ checking
+  function analyze() {
+    var b = S.board, N = b.n * b.n, original = [];
+    for (var i = 0; i < N; i++) {
+      original.push(S.colors && S.startGroup >= 0 && !S.edited[i] && S.colors.groups[i] === S.startGroup && !!S.values[i]);
+    }
+    S.report = L.analyze({ n: b.n, br: b.br, bc: b.bc, cells: S.values }, {
+      pinned: S.pinned, original: original, checkAgainstOriginal: S.checkAnswer && S.startGroup >= 0,
+      protectOriginal: S.protect && S.startGroup >= 0
+    });
+    S.altIndex = 0;
+    render();
+    testLog();
+  }
+
+  // ------------------------------------------------------------ test log
+  /* While testing from the Mac (tools/devserver.py), send each photo, what
+   * was read, and any fixes back to the Mac. Only when the app was opened
+   * from this computer's own address on the home network; never from the
+   * hosted copy. Failures are ignored. */
+  var TEST_LOG = /^(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/.test(location.hostname);
+  function testLog() {
+    if (!TEST_LOG || !S.board) return;
+    var first = !S.shot;
+    var msg = shotReport(first ? 'read' : 'update');
+    if (first) {
+      try { msg.photo = S.photoCanvas.toDataURL('image/jpeg', 0.92); } catch (e) { /* ignore */ }
+    }
+    try {
+      var x = new XMLHttpRequest();
+      x.open('POST', '/log');
+      x.setRequestHeader('Content-Type', 'application/json');
+      x.send(JSON.stringify(msg));
+    } catch (e) { /* not testing */ }
+  }
+
+  function currentRemoval() {
+    var r = S.report;
+    if (!r.removalSets.length) return [];
+    if (S.altIndex === 0) return r.suggested;
+    return r.removalSets[S.altIndex % r.removalSets.length];
+  }
+
+  function pieceName(v) {
+    if (!S.board.colorMode) return 'The <b>' + sym(v) + '</b>';
+    return 'The <span class="sw" style="border-radius:8px;background:' + rgbCss(S.board.colors[v - 1]) + '"></span> one';
+  }
+  /* How a value is written: 1-9, then A-G (10-16) on 16x16 boards. */
+  function sym(v) { return v > 9 ? String.fromCharCode(55 + v) : String(v); }
+  function rgbCss(c) { return 'rgb(' + Math.round(c[0]) + ',' + Math.round(c[1]) + ',' + Math.round(c[2]) + ')'; }
+
+  function cellName(i) {
+    var n = S.board.n;
+    return 'row ' + (Math.floor(i / n) + 1) + ', column ' + (i % n + 1);
+  }
+
+  /* Solve (D26, D29): the answer to the board exactly as read, or null if
+   * it can't be finished as it is. */
+  function findSolution() {
+    var b = S.board, res = L.solve(L.geometry(b.n, b.br, b.bc), S.values, 2);
+    return res.count ? { cells: res.solution, many: res.count > 1 } : null;
+  }
+
+  function render() {
+    var r = S.report, rem = currentRemoval(), v = $('verdict'), html = '';
+    var wrong = r.wrongVsAnswer || [];
+    S.solution = S.goal === 'solve' ? findSolution() : null;
+    if (S.goal === 'solve') {
+      if (S.solution) {
+        v.className = 'good';
+        html = '🧩 Here\'s the answer. The new numbers are in grey.';
+        if (S.solution.many) html += '<div style="font-size:15px;font-weight:normal;margin-top:6px">This puzzle has more than one answer. This is one.</div>';
+      } else {
+        v.className = 'bad';
+        html = 'This can\'t be solved as it is.' +
+          '<div style="font-size:15px;font-weight:normal;margin-top:6px">If I read a number wrong, tap it to fix it.</div>' +
+          '<div class="row"><button class="btn" id="solveCheck">✅ Check it</button>' +
+          '<label class="btn">📷 Retake<input type="file" accept="image/*" capture="environment" id="solveRetake"></label></div>';
+      }
+      v.innerHTML = html;
+      if (!S.solution) $('solveRetake').onchange = function () { onFile(this); };
+      $('retake').style.display = tooUnsure() ? '' : 'none';
+      $('sendPanel').style.display = S.found ? '' : 'none';
+      if (!S.sent) $('sendMsg').innerHTML = '';
+      $('altBtn').style.display = 'none';
+      $('viewBtn').innerHTML = S.view === 'clean' ? 'Show photo' : 'Show clean';
+      drawBoard([], []);
+      $('legend').innerHTML = '';
+      drawColorPanel();
+      return;
+    }
+    if (r.solved) {
+      v.className = 'good'; html = '🎉 Solved! Every number fits.';
+    } else if (r.ok) {
+      v.className = wrong.length ? 'warn' : 'good';
+      html = '✅ Nothing impossible here. Keep going!';
+      if (wrong.length) html += '<br>But ' + wrong.length + ' number' + (wrong.length > 1 ? 's don\'t' : ' doesn\'t') + ' match the puzzle\'s answer (yellow).';
+    } else if (r.removalSize > 0) {
+      v.className = 'bad';
+      var piece = S.board.colorMode ? 'ball' : 'number';
+      html = 'Remove ' + (r.removalSize === 1 ? 'this ' + piece : 'these ' + r.removalSize + ' ' + piece + 's') + ':<ul>';
+      for (var i = 0; i < rem.length; i++) html += '<li>' + pieceName(S.values[rem[i]]) + ' in ' + cellName(rem[i]) + '</li>';
+      html += '</ul>';
+      if (S.protect && r.startRemoved > 0) html += '<div style="font-size:15px;font-weight:normal;margin-top:6px">' +
+        (r.startRemoved === 1 ? 'One starting ' + piece + ' has' : r.startRemoved + ' starting ' + piece + 's have') +
+        ' to be removed too: the starting ' + piece + 's clash with each other, so one of them was moved.</div>';
+      if (r.removalSets.length > 1) html += '<div style="font-size:15px;font-weight:normal;margin-top:6px">There ' + (r.removalComplete ? 'are ' + r.removalSets.length : 'are lots of') + ' ways to fix it. This is one.</div>';
+    } else {
+      v.className = 'bad';
+      html = 'This board is very mixed up. The numbers outlined in red clash with each other.';
+    }
+    v.innerHTML = html;
+    $('retake').style.display = tooUnsure() ? '' : 'none';
+    $('sendPanel').style.display = S.found ? '' : 'none';
+    if (!S.sent) $('sendMsg').innerHTML = '';
+    $('altBtn').style.display = r.removalSets.length > 1 ? '' : 'none';
+    $('viewBtn').innerHTML = S.view === 'clean' ? 'Show photo' : 'Show clean';
+    drawBoard(rem, wrong);
+    drawLegend(rem, wrong);
+    drawColorPanel();
+  }
+
+  /* Too many numbers read unsurely: ask for another photo (D24). On the
+   * owner's photos, good ones had 0-1 unsure squares, poor ones 3+ and a
+   * tenth or more of the numbers. */
+  function tooUnsure() {
+    var filled = 0, unsure = 0, cells = S.board.cells;
+    for (var i = 0; i < cells.length; i++) {
+      if (!cells[i] || cells[i].empty) continue;
+      filled++;
+      if (!S.edited[i] && !S.pinned[i] && cells[i].confidence < 0.8) unsure++;
+    }
+    return unsure >= 3 && unsure >= filled * 0.1;
+  }
+
+  // ------------------------------------------------------------ send a photo (D23)
+  /* What was read and what the person fixed, to go with the photo. */
+  function shotReport(kind) {
+    var b = S.board, r = S.report;
+    if (!S.shot) S.shot = String(Date.now());
+    return {
+      id: S.shot, kind: kind, time: new Date().toISOString(),
+      device: navigator.userAgent, screen: (window.screen ? screen.width + 'x' + screen.height : ''),
+      settings: { mode: $('modeSel').value, size: $('sizeSel').value, protect: S.protect, checkAnswer: S.checkAnswer },
+      board: { n: b.n, br: b.br, bc: b.bc, colorMode: !!b.colorMode, corners: S.corners,
+        read: b.cells.map(function (c) { return c.digit || 0; }),
+        confidence: b.cells.map(function (c) { return c.empty ? 1 : Math.round((c.confidence || 0) * 100) / 100; }) },
+      values: S.values, edited: S.edited, pinned: S.pinned,
+      groups: S.colors ? S.colors.groups : null, startGroup: S.startGroup,
+      verdict: { ok: r.ok, solved: r.solved, removalSize: r.removalSize, suggested: r.suggested, ways: r.removalSets.length }
+    };
+  }
+  function dataUrlBlob(url) {
+    var parts = url.split(','), bin = atob(parts[1]), a = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+    return new Blob([a], { type: parts[0].split(':')[1].split(';')[0] });
+  }
+  $('sendBtn').onclick = function () {
+    if (!S.board || !S.found) return;
+    var msg = shotReport('send'), photo = S.photoCanvas.toDataURL('image/jpeg', 0.92);
+    S.sent = true;
+    if (TEST_LOG) {
+      // Testing at home: straight to the Mac.
+      msg.photo = photo;
+      var x = new XMLHttpRequest();
+      x.open('POST', '/log');
+      x.setRequestHeader('Content-Type', 'application/json');
+      x.onload = function () { $('sendMsg').innerHTML = x.status < 300 ? 'Sent. Thank you!' : 'Couldn\'t send it.'; };
+      x.onerror = function () { $('sendMsg').innerHTML = 'Couldn\'t send it.'; };
+      x.send(JSON.stringify(msg));
+      return;
+    }
+    // Hosted: the phone's own share sheet (AirDrop, Messages, email...).
+    var name = 'sudoku-' + msg.id, files = null;
+    try {
+      files = [new File([dataUrlBlob(photo)], name + '.jpg', { type: 'image/jpeg' }),
+        new File([JSON.stringify(msg)], name + '.json', { type: 'application/json' })];
+    } catch (e) { files = null; }
+    if (files && navigator.canShare && navigator.share) {
+      if (!navigator.canShare({ files: files })) files = files.slice(0, 1);
+      if (navigator.canShare({ files: files })) {
+        navigator.share({ files: files, title: 'Sudoku photo' }).then(function () {
+          $('sendMsg').innerHTML = 'Sent. Thank you!';
+        }, function () { /* cancelled */ });
+        return;
+      }
+    }
+    // Old devices: save the photo instead.
+    var a = document.createElement('a');
+    a.href = photo; a.download = name + '.jpg';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    $('sendMsg').innerHTML = 'Saved the photo. Send it on from your downloads.';
+  };
+
+  // ------------------------------------------------------------ make a puzzle (D22)
+  var LEVEL_NAMES = ['Very easy', 'Easy', 'Medium', 'Hard', 'Very hard'];
+  var made = null;
+  try { made = JSON.parse(store.get('made') || 'null'); } catch (e) { made = null; }
+  if (store.get('makeSize')) $('makeSize').value = store.get('makeSize');
+  if (store.get('makeLevel')) $('levelRange').value = store.get('makeLevel');
+  function levelLabel() { $('levelName').innerHTML = LEVEL_NAMES[+$('levelRange').value - 1]; }
+  $('levelRange').oninput = $('levelRange').onchange = function () { levelLabel(); store.set('makeLevel', this.value); };
+  $('makeSize').onchange = function () { store.set('makeSize', this.value); };
+  levelLabel();
+  function showMake() { drawMade(); show('make'); drawMade(); }
+  $('makeBack').onclick = function () { show('home'); };
+  $('makeBtn').onclick = function () {
+    made = L.generate(+$('makeSize').value, +$('levelRange').value);
+    made.showAnswer = false;
+    store.set('made', JSON.stringify(made));
+    drawMade();
+  };
+  $('makeAnswerBtn').onclick = function () { if (made) { made.showAnswer = !made.showAnswer; drawMade(); } };
+  $('makeCheckBtn').onclick = function () { show('check'); };
+  function drawMade() {
+    if (!made) { $('madeArea').style.display = 'none'; return; }
+    $('madeArea').style.display = '';
+    var n = made.n, count = 0, i;
+    for (i = 0; i < n * n; i++) if (made.cells[i]) count++;
+    $('makeInfo').innerHTML = count + ' starting numbers. ' + LEVEL_NAMES[(made.level || 3) - 1] + ', ' + n + ' × ' + n + '.';
+    $('makeAnswerBtn').innerHTML = made.showAnswer ? 'Hide the answer' : 'Show the answer';
+    var cv = $('makeCanvas'), cssW = Math.min(cv.parentNode.clientWidth || 340, 700), dpr = window.devicePixelRatio || 1;
+    cv.width = Math.round(cssW * dpr); cv.height = Math.round(cssW * dpr);
+    cv.style.width = cssW + 'px'; cv.style.height = cssW + 'px';
+    var ctx = cv.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    var pad = 6, size = cssW - 2 * pad, cell = size / n;
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cssW, cssW);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (i = 0; i < n * n; i++) {
+      var x = pad + (i % n) * cell, y = pad + Math.floor(i / n) * cell, v = made.cells[i];
+      if (v) {
+        ctx.fillStyle = '#111';
+        ctx.font = 'bold ' + Math.round(cell * 0.58) + 'px Helvetica, Arial, sans-serif';
+        ctx.fillText(sym(v), x + cell / 2, y + cell / 2 + cell * 0.03);
+      } else if (made.showAnswer) {
+        ctx.fillStyle = '#9aa8c8';
+        ctx.font = Math.round(cell * 0.5) + 'px Helvetica, Arial, sans-serif';
+        ctx.fillText(sym(made.solution[i]), x + cell / 2, y + cell / 2 + cell * 0.03);
+      }
+    }
+    ctx.strokeStyle = '#333';
+    for (i = 0; i <= n; i++) {
+      ctx.lineWidth = i % made.br === 0 ? 3 : 1;
+      ctx.beginPath(); ctx.moveTo(pad, pad + i * cell); ctx.lineTo(pad + size, pad + i * cell); ctx.stroke();
+      ctx.lineWidth = i % made.bc === 0 ? 3 : 1;
+      ctx.beginPath(); ctx.moveTo(pad + i * cell, pad); ctx.lineTo(pad + i * cell, pad + size); ctx.stroke();
+    }
+  }
+
+  // ------------------------------------------------------------ drawing
+  var canvas = $('boardCanvas');
+  function drawBoard(rem, wrong) {
+    var b = S.board, n = b.n;
+    var cssW = Math.min($('boardWrap').clientWidth || 340, 700);
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(cssW * dpr); canvas.height = Math.round(cssW * dpr);
+    canvas.style.height = cssW + 'px'; canvas.style.width = cssW + 'px';
+    var ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    var pad = 6, size = cssW - 2 * pad, cell = size / n;
+    var remSet = {}, wrongSet = {}, i;
+    for (i = 0; i < rem.length; i++) remSet[rem[i]] = true;
+    for (i = 0; i < wrong.length; i++) wrongSet[wrong[i]] = true;
+    var share = S.report.share;
+
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, cssW, cssW);
+    if (S.view === 'photo' && S.warped) {
+      var tmp = document.createElement('canvas');
+      tmp.width = S.warped.width; tmp.height = S.warped.height;
+      var id = tmp.getContext('2d').createImageData(tmp.width, tmp.height);
+      id.data.set(S.warped.data);
+      tmp.getContext('2d').putImageData(id, 0, 0);
+      ctx.drawImage(tmp, pad, pad, size, size);
+    }
+    for (i = 0; i < n * n; i++) {
+      var x = pad + (i % n) * cell, y = pad + Math.floor(i / n) * cell;
+      var fill = null;
+      if (remSet[i]) fill = 'rgba(230,40,40,0.38)';
+      else if (wrongSet[i]) fill = 'rgba(255,200,0,0.45)';
+      else if (share[i] > 0) fill = 'rgba(255,150,40,0.22)';
+      if (S.view !== 'photo' && S.colors && S.values[i] && !S.edited[i] && S.colors.groups[i] >= 0) {
+        // the magnet's own colour, faintly, so the screen looks like the board
+        var pc = S.colors.papers[S.colors.groups[i]];
+        ctx.fillStyle = 'rgba(' + Math.round(pc[0]) + ',' + Math.round(pc[1]) + ',' + Math.round(pc[2]) + ',0.35)';
+        ctx.fillRect(x + 3, y + 3, cell - 6, cell - 6);
+      }
+      if (fill) { ctx.fillStyle = fill; ctx.fillRect(x, y, cell, cell); }
+      if (S.report.duplicates[i]) {
+        ctx.strokeStyle = '#d01010'; ctx.lineWidth = 3;
+        ctx.strokeRect(x + 4, y + 4, cell - 8, cell - 8);
+      }
+      var val = S.values[i];
+      if (val) {
+        var col = '#222';
+        if (S.colors && S.colors.groups[i] >= 0 && !S.edited[i]) col = inkColor(S.colors.colors[S.colors.groups[i]]);
+        if (S.edited[i]) col = '#111';
+        if (S.board.colorMode) {
+          var bc2 = S.board.colors[val - 1] || [128, 128, 128];
+          if (S.view !== 'photo' || S.edited[i]) {
+            ctx.fillStyle = rgbCss(bc2);
+            ctx.beginPath(); ctx.arc(x + cell / 2, y + cell / 2, cell * 0.34, 0, Math.PI * 2); ctx.fill();
+            ctx.strokeStyle = 'rgba(0,0,0,0.25)'; ctx.lineWidth = 1; ctx.stroke();
+          }
+        } else if (S.view === 'photo') {
+          // small label in the corner so the photo stays visible
+          ctx.fillStyle = 'rgba(255,255,255,0.85)';
+          ctx.fillRect(x + 2, y + 2, cell * 0.36, cell * 0.36);
+          ctx.fillStyle = '#000';
+          ctx.font = 'bold ' + Math.round(cell * 0.3) + 'px Helvetica, Arial, sans-serif';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText(sym(val), x + 2 + cell * 0.18, y + 2 + cell * 0.19);
+        } else {
+          ctx.fillStyle = col;
+          ctx.font = 'bold ' + Math.round(cell * 0.6) + 'px Helvetica, Arial, sans-serif';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText(sym(val), x + cell / 2, y + cell / 2 + cell * 0.03);
+        }
+        if (remSet[i]) {
+          ctx.strokeStyle = 'rgba(200,0,0,0.8)'; ctx.lineWidth = Math.max(2, cell * 0.06);
+          ctx.beginPath();
+          ctx.moveTo(x + cell * 0.18, y + cell * 0.18); ctx.lineTo(x + cell * 0.82, y + cell * 0.82);
+          ctx.moveTo(x + cell * 0.82, y + cell * 0.18); ctx.lineTo(x + cell * 0.18, y + cell * 0.82);
+          ctx.stroke();
+        }
+        var c = S.board.cells[i];
+        if (!S.edited[i] && !S.pinned[i] && c && !c.empty && c.confidence < 0.8) {
+          ctx.fillStyle = '#e07000';
+          ctx.font = 'bold ' + Math.round(cell * 0.26) + 'px Helvetica, Arial, sans-serif';
+          ctx.fillText('?', x + cell * 0.85, y + cell * 0.2);
+        }
+      }
+      if (!val && S.solution && S.view !== 'photo') {
+        if (S.board.colorMode) {
+          var sc = S.board.colors[S.solution.cells[i] - 1] || [160, 160, 160];
+          ctx.globalAlpha = 0.55; ctx.fillStyle = rgbCss(sc);
+          ctx.beginPath(); ctx.arc(x + cell / 2, y + cell / 2, cell * 0.28, 0, Math.PI * 2); ctx.fill();
+          ctx.globalAlpha = 1;
+        } else {
+          ctx.fillStyle = '#8a93a8';
+          ctx.font = Math.round(cell * 0.55) + 'px Helvetica, Arial, sans-serif';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText(sym(S.solution.cells[i]), x + cell / 2, y + cell / 2 + cell * 0.03);
+        }
+      }
+      if (S.pinned[i]) {
+        ctx.font = Math.round(cell * 0.24) + 'px sans-serif';
+        ctx.fillText('📌', x + cell * 0.82, y + cell * 0.82);
+      }
+    }
+    // grid lines
+    ctx.strokeStyle = '#333';
+    for (i = 0; i <= n; i++) {
+      ctx.lineWidth = i % b.br === 0 ? 3 : 1;
+      ctx.beginPath(); ctx.moveTo(pad, pad + i * cell); ctx.lineTo(pad + size, pad + i * cell); ctx.stroke();
+      ctx.lineWidth = i % b.bc === 0 ? 3 : 1;
+      ctx.beginPath(); ctx.moveTo(pad + i * cell, pad); ctx.lineTo(pad + i * cell, pad + size); ctx.stroke();
+    }
+  }
+
+  /* Darken/saturate an ink colour so it reads well on white. */
+  function inkColor(rgb) {
+    var mx = Math.max(rgb[0], rgb[1], rgb[2], 1), f = Math.min(1, 150 / mx);
+    return 'rgb(' + Math.round(rgb[0] * f) + ',' + Math.round(rgb[1] * f) + ',' + Math.round(rgb[2] * f) + ')';
+  }
+
+  function drawLegend(rem, wrong) {
+    var parts = [];
+    if (rem.length) parts.push('<span class="sw" style="background:rgba(230,40,40,.38)"></span>remove this');
+    var dup = false, maybe = false, unsure = false, i;
+    for (i = 0; i < S.values.length; i++) {
+      if (S.report.duplicates[i]) dup = true;
+      if (S.report.share[i] > 0 && rem.indexOf(i) < 0) maybe = true;
+      var c = S.board.cells[i];
+      if (S.values[i] && !S.edited[i] && !S.pinned[i] && c && !c.empty && c.confidence < 0.8) unsure = true;
+    }
+    if (dup) parts.push('<span class="sw" style="border-color:#d01010"></span>same number twice in a row, column or box');
+    if (maybe) parts.push('<span class="sw" style="background:rgba(255,150,40,.22)"></span>could be this one instead');
+    if (wrong.length) parts.push('<span class="sw" style="background:rgba(255,200,0,.45)"></span>doesn\'t match the answer');
+    if (unsure) parts.push('<b style="color:#e07000">?</b> not sure I read it right');
+    $('legend').innerHTML = parts.join('<br>');
+  }
+
+  function drawColorPanel() {
+    if (!S.colors) { $('colorPanel').style.display = 'none'; return; }
+    $('colorPanel').style.display = '';
+    var cols = S.colors.colors, html = '';
+    for (var g = 0; g < 2; g++) {
+      // a little square in that group's colours, with a number on it
+      html += '<button class="chip' + (S.startGroup === g ? ' sel' : '') + '" data-g="' + g + '"><span class="tile" style="background:' +
+        rgbCss(S.colors.papers[g]) + ';color:' + rgbCss(cols[g]) + '">5</span>These</button>';
+    }
+    html += '<button class="chip' + (S.startGroup < 0 ? ' sel' : '') + '" data-g="-1">Don\'t know</button>';
+    $('colorChips').innerHTML = html;
+    $('answerChk').checked = S.checkAnswer;
+    $('answerChk').disabled = S.startGroup < 0;
+    $('protectChk').checked = S.protect;
+    $('protectChk').disabled = S.startGroup < 0;
+  }
+  $('colorChips').onclick = function (e) {
+    var t = e.target;
+    while (t && t !== this && !t.getAttribute('data-g')) t = t.parentNode;
+    if (!t || t === this) return;
+    S.startGroup = +t.getAttribute('data-g');
+    store.set('startHue', S.startGroup >= 0 ? String(Math.round(hue(telltale(S.startGroup)))) : 'none');
+    analyze();
+  };
+  $('answerChk').onchange = function () { S.checkAnswer = this.checked; analyze(); };
+  $('protectChk').onchange = function () { S.protect = this.checked; store.set('protect', this.checked ? 'yes' : 'no'); analyze(); };
+
+  // ------------------------------------------------------------ result buttons
+  $('altBtn').onclick = function () { S.altIndex++; render(); };
+  // "Check it" from a board Solve couldn't finish.
+  $('verdict').onclick = function (e) {
+    if (e.target && e.target.id === 'solveCheck') { setGoal('check'); render(); window.scrollTo(0, 0); }
+  };
+  $('viewBtn').onclick = function () { S.view = S.view === 'clean' ? 'photo' : 'clean'; render(); };
+  $('newBtn').onclick = function () { show('check'); };
+  $('rotateBtn').onclick = function () {
+    busy(true, 'Turning…');
+    later(function () {
+      var corners = P.turnCorners(S.corners, 1);
+      var res = P.readPhoto(S.photo, reader, readOpts({ size: S.board.n, corners: corners, autoTurn: false, mode: S.board.colorMode ? 'colors' : 'numbers' }));
+      busy(false);
+      S.corners = res.corners; S.warped = res.warped; S.shot = null; setBoard(res.board);
+    });
+  };
+  $('fixCornersBtn').onclick = function () { startCorners('<b>Drag the 4 dots</b> onto the outside corners of the grid.'); };
+
+  // ------------------------------------------------------------ fixing a cell
+  var pickCell = -1;
+  canvas.onclick = function (e) {
+    var rect = canvas.getBoundingClientRect(), n = S.board.n;
+    var pad = 6 * rect.width / (canvas.width / (window.devicePixelRatio || 1));
+    var size = rect.width - 2 * pad;
+    var col = Math.floor((e.clientX - rect.left - pad) / size * n), row = Math.floor((e.clientY - rect.top - pad) / size * n);
+    if (col < 0 || row < 0 || col >= n || row >= n) return;
+    openPicker(row * n + col);
+  };
+  function openPicker(i) {
+    pickCell = i;
+    var n = S.board.n, html = '';
+    for (var d = 1; d <= n; d++) {
+      var label = S.board.colorMode ? '<span class="ball" data-d="' + d + '" style="background:' + rgbCss(S.board.colors[d - 1]) + '"></span>' : sym(d);
+      html += '<button data-d="' + d + '"' + (S.values[i] === d ? ' class="cur"' : '') + '>' + label + '</button>';
+    }
+    $('pickerDigits').innerHTML = html;
+    $('pickerDigits').className = n > 9 ? 'many' : '';
+    $('pickerTitle').innerHTML = 'Row ' + (Math.floor(i / n) + 1) + ', column ' + (i % n + 1) + ': what ' + (S.board.colorMode ? 'colour' : n > 9 ? 'number or letter' : 'number') + ' is there?';
+    $('pickPin').innerHTML = S.pinned[i] ? '📌 Unpin' : '📌 This one is right';
+    $('picker').className = 'on';
+  }
+  function closePicker() { $('picker').className = ''; pickCell = -1; }
+  function setCell(v) {
+    var i = pickCell, c = S.board.cells[i];
+    if (S.values[i] !== v) {
+      S.values[i] = v; S.edited[i] = true;
+      if (v && c && !c.empty && c.feature) {
+        reader.teach(c.feature, v);
+        store.set('taught', reader.exportTaught());
+        // Re-read the other cells: the fix may match them too.
+        for (var j = 0; j < S.board.cells.length; j++) {
+          var cj = S.board.cells[j];
+          if (j === i || S.edited[j] || cj.empty) continue;
+          var r = reader.classify(cj.feature, S.board.n);
+          if (r.taught) { S.values[j] = r.digit; cj.digit = r.digit; cj.confidence = r.confidence; }
+        }
+      }
+    }
+    closePicker();
+    analyze();
+  }
+  $('pickerDigits').onclick = function (e) { var d = e.target.getAttribute && e.target.getAttribute('data-d'); if (d) setCell(+d); };
+  $('pickEmpty').onclick = function () { setCell(0); };
+  $('pickPin').onclick = function () { S.pinned[pickCell] = !S.pinned[pickCell]; closePicker(); analyze(); };
+  $('pickCancel').onclick = closePicker;
+  $('picker').onclick = function (e) { if (e.target === this) closePicker(); };
+
+  // ------------------------------------------------------------ corner editing
+  var cc = $('cornerCanvas'), drag = -1, cScale = 1, cornerMsg = '';
+  function startCorners(msg) {
+    cornerMsg = msg;
+    show('corners');
+    $('corners').getElementsByTagName('p')[0].innerHTML = msg;
+    later(drawCorners);
+  }
+  function drawCorners() {
+    var w = S.photoCanvas.width, h = S.photoCanvas.height;
+    var cssW = $('cornerWrap').clientWidth || 340;
+    var maxH = (window.innerHeight || 600) * 0.7;
+    cScale = Math.min(cssW / w, maxH / h);
+    var dw = w * cScale, dh = h * cScale, dpr = window.devicePixelRatio || 1;
+    cc.width = Math.round(dw * dpr); cc.height = Math.round(dh * dpr);
+    cc.style.width = dw + 'px'; cc.style.height = dh + 'px';
+    var ctx = cc.getContext('2d');
+    ctx.setTransform(dpr * cScale, 0, 0, dpr * cScale, 0, 0);
+    ctx.drawImage(S.photoCanvas, 0, 0);
+    var c = S.corners;
+    ctx.strokeStyle = '#00d060'; ctx.lineWidth = 3 / cScale;
+    ctx.beginPath(); ctx.moveTo(c[0][0], c[0][1]);
+    for (var i = 1; i <= 4; i++) ctx.lineTo(c[i % 4][0], c[i % 4][1]);
+    ctx.stroke();
+    for (i = 0; i < 4; i++) {
+      ctx.fillStyle = drag === i ? 'rgba(255,60,60,0.8)' : 'rgba(0,200,90,0.7)';
+      ctx.beginPath(); ctx.arc(c[i][0], c[i][1], 14 / cScale, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2 / cScale; ctx.stroke();
+    }
+  }
+  function pointer(e) {
+    var t = e.touches && e.touches.length ? e.touches[0] : (e.changedTouches && e.changedTouches[0]) || e;
+    var r = cc.getBoundingClientRect();
+    return [(t.clientX - r.left) / cScale, (t.clientY - r.top) / cScale];
+  }
+  function down(e) {
+    var p = pointer(e), best = -1, bd = Infinity;
+    for (var i = 0; i < 4; i++) {
+      var d = Math.pow(p[0] - S.corners[i][0], 2) + Math.pow(p[1] - S.corners[i][1], 2);
+      if (d < bd) { bd = d; best = i; }
+    }
+    if (Math.sqrt(bd) * cScale < 60) { drag = best; e.preventDefault(); drawCorners(); }
+  }
+  function move(e) {
+    if (drag < 0) return;
+    e.preventDefault();
+    var p = pointer(e);
+    S.corners[drag] = [Math.max(0, Math.min(S.photoCanvas.width, p[0])), Math.max(0, Math.min(S.photoCanvas.height, p[1]))];
+    drawCorners();
+  }
+  function up() { if (drag >= 0) { drag = -1; drawCorners(); } }
+  cc.addEventListener('touchstart', down, false);
+  cc.addEventListener('touchmove', move, false);
+  cc.addEventListener('touchend', up, false);
+  cc.addEventListener('mousedown', down, false);
+  window.addEventListener('mousemove', move, false);
+  window.addEventListener('mouseup', up, false);
+  $('cornersBack').onclick = function () { show(S.board ? 'result' : 'check'); };
+  $('cornersOk').onclick = function () {
+    busy(true, 'Looking at the board…');
+    later(function () { usePhoto(S.photoCanvas, S.corners.slice()); });
+  };
+
+  // ------------------------------------------------------------ live camera
+  var md = navigator.mediaDevices;
+  var stream = null, liveTimer = null, lastQuad = null, steady = 0;
+  if (md && md.getUserMedia && window.isSecureContext !== false) $('liveBtn').style.display = '';
+  $('liveBtn').onclick = function () {
+    show('live');
+    $('liveMsg').innerHTML = 'Point the camera at the whole board…';
+    md.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false })
+      .then(function (s) {
+        stream = s;
+        var v = $('video');
+        v.srcObject = s;
+        v.play();
+        steady = 0; lastQuad = null;
+        liveTimer = setTimeout(liveTick, 600);
+      })
+      .catch(function () { $('liveMsg').innerHTML = '<span class="err">Couldn\'t use the camera. Use "Take a picture" instead.</span>'; });
+  };
+  function stopLive() {
+    if (liveTimer) clearTimeout(liveTimer);
+    liveTimer = null;
+    if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+  }
+  var small = document.createElement('canvas');
+  function liveTick() {
+    liveTimer = null;
+    var v = $('video');
+    if (!stream || !v.videoWidth) { liveTimer = setTimeout(liveTick, 400); return; }
+    var f = Math.min(1, 640 / Math.max(v.videoWidth, v.videoHeight));
+    small.width = Math.round(v.videoWidth * f); small.height = Math.round(v.videoHeight * f);
+    small.getContext('2d').drawImage(v, 0, 0, small.width, small.height);
+    var quad = V.findGrid(canvasImage(small));
+    var ov = $('liveOverlay'), r = v.getBoundingClientRect();
+    ov.width = r.width; ov.height = r.height;
+    var ctx = ov.getContext('2d');
+    ctx.clearRect(0, 0, ov.width, ov.height);
+    if (quad) {
+      var k = r.width / small.width;
+      ctx.strokeStyle = '#00e070'; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(quad[0][0] * k, quad[0][1] * k);
+      for (var i = 1; i <= 4; i++) ctx.lineTo(quad[i % 4][0] * k, quad[i % 4][1] * k);
+      ctx.stroke();
+      var moved = 0;
+      if (lastQuad) for (i = 0; i < 4; i++) moved = Math.max(moved, Math.abs(quad[i][0] - lastQuad[i][0]) + Math.abs(quad[i][1] - lastQuad[i][1]));
+      steady = lastQuad && moved < small.width * 0.02 ? steady + 1 : 0;
+      lastQuad = quad;
+      $('liveMsg').innerHTML = steady >= 2 ? 'Got it!' : 'Found it, hold still…';
+      if (steady >= 2) { snap(); return; }
+    } else {
+      steady = 0; lastQuad = null;
+      $('liveMsg').innerHTML = 'Point the camera at the whole board…';
+    }
+    liveTimer = setTimeout(liveTick, 350);
+  }
+  function snap() {
+    var v = $('video');
+    if (!v.videoWidth) return;
+    var f = Math.min(1, MAX_PHOTO / Math.max(v.videoWidth, v.videoHeight));
+    var c = document.createElement('canvas');
+    c.width = Math.round(v.videoWidth * f); c.height = Math.round(v.videoHeight * f);
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    stopLive();
+    busy(true, 'Looking at the board…');
+    later(function () { usePhoto(c, null); });
+  }
+  $('liveSnap').onclick = snap;
+  $('liveBack').onclick = function () { stopLive(); show('check'); };
+
+  window.addEventListener('resize', function () { if (S.report && $('result').className.indexOf('on') >= 0) render(); });
+
+  // Work offline once loaded (needs https; ignored elsewhere).
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js').catch(function () {});
+  }
+})();

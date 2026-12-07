@@ -1,0 +1,880 @@
+/* Finding a Sudoku grid in a photo and cutting out the numbers.
+ *
+ * Plain ES5 with typed arrays, no libraries, so it runs on old iPads and
+ * Fire tablets. Works on {data, width, height} RGBA images (canvas ImageData
+ * or the same shape built in Node for tests).
+ *
+ * Steps: grayscale -> local (adaptive) threshold -> biggest grid-like blob ->
+ * its four corners -> straighten (perspective warp) -> find the grid lines ->
+ * guess the size (4, 6 or 9) -> one small picture of each cell's number.
+ */
+(function (root) {
+  'use strict';
+
+  var FEAT = 24;      // feature image is FEAT x FEAT
+  var FIT = 20;       // the number is scaled to fit in FIT x FIT
+
+  function gray(img) {
+    var d = img.data, n = img.width * img.height, g = new Uint8Array(n);
+    for (var i = 0, j = 0; i < n; i++, j += 4) {
+      g[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8;
+    }
+    return g;
+  }
+
+  /* Shrink an image so its long side is at most `max` (box filter). */
+  function downscale(img, max) {
+    var w = img.width, h = img.height;
+    var f = Math.max(w, h) / max;
+    if (f <= 1) return { data: img.data, width: w, height: h, scale: 1 };
+    var W = Math.round(w / f), H = Math.round(h / f);
+    var out = new Uint8ClampedArray(W * H * 4), d = img.data;
+    for (var y = 0; y < H; y++) {
+      var sy0 = Math.floor(y * f), sy1 = Math.min(h, Math.max(sy0 + 1, Math.floor((y + 1) * f)));
+      for (var x = 0; x < W; x++) {
+        var sx0 = Math.floor(x * f), sx1 = Math.min(w, Math.max(sx0 + 1, Math.floor((x + 1) * f)));
+        var r = 0, gg = 0, b = 0, c = 0;
+        for (var yy = sy0; yy < sy1; yy += 1) {
+          for (var xx = sx0; xx < sx1; xx += 1) {
+            var k = (yy * w + xx) * 4;
+            r += d[k]; gg += d[k + 1]; b += d[k + 2]; c++;
+          }
+        }
+        var o = (y * W + x) * 4;
+        out[o] = r / c; out[o + 1] = gg / c; out[o + 2] = b / c; out[o + 3] = 255;
+      }
+    }
+    return { data: out, width: W, height: H, scale: f };
+  }
+
+  /* Dark-on-light threshold against the local average. 1 = dark. */
+  function adaptiveThreshold(g, w, h, win, offset) {
+    var iw = w + 1, integ = new Float64Array(iw * (h + 1)), x, y;
+    for (y = 0; y < h; y++) {
+      var rowSum = 0;
+      for (x = 0; x < w; x++) {
+        rowSum += g[y * w + x];
+        integ[(y + 1) * iw + x + 1] = integ[y * iw + x + 1] + rowSum;
+      }
+    }
+    var r = win >> 1, out = new Uint8Array(w * h);
+    for (y = 0; y < h; y++) {
+      var y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+      for (x = 0; x < w; x++) {
+        var x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
+        var s = integ[y1 * iw + x1] - integ[y0 * iw + x1] - integ[y1 * iw + x0] + integ[y0 * iw + x0];
+        var mean = s / ((x1 - x0) * (y1 - y0));
+        out[y * w + x] = g[y * w + x] < mean - Math.max(offset, mean * 0.07) ? 1 : 0;
+      }
+    }
+    return out;
+  }
+
+  /* 8-connected components of a 0/1 mask. */
+  function components(mask, w, h) {
+    var labels = new Int32Array(w * h), parent = [0], next = 1, x, y, i;
+    function find(a) { while (parent[a] !== a) { parent[a] = parent[parent[a]]; a = parent[a]; } return a; }
+    function union(a, b) { a = find(a); b = find(b); if (a !== b) parent[a < b ? b : a] = a < b ? a : b; }
+    for (y = 0; y < h; y++) {
+      for (x = 0; x < w; x++) {
+        i = y * w + x;
+        if (!mask[i]) continue;
+        var l = 0, nb;
+        if (x > 0 && (nb = labels[i - 1])) l = nb;
+        if (y > 0) {
+          if (x > 0 && (nb = labels[i - w - 1])) { if (l) union(l, nb); else l = nb; }
+          if ((nb = labels[i - w])) { if (l) union(l, nb); else l = nb; }
+          if (x < w - 1 && (nb = labels[i - w + 1])) { if (l) union(l, nb); else l = nb; }
+        }
+        if (!l) { l = next++; parent.push(l); }
+        labels[i] = l;
+      }
+    }
+    var remap = new Int32Array(next), comps = [], count = 0;
+    for (i = 1; i < next; i++) {
+      var root = find(i);
+      if (!remap[root]) {
+        remap[root] = ++count;
+        comps.push({ id: count, n: 0, minx: w, miny: h, maxx: -1, maxy: -1, sx: 0, sy: 0 });
+      }
+      remap[i] = remap[root];
+    }
+    for (y = 0; y < h; y++) {
+      for (x = 0; x < w; x++) {
+        i = y * w + x;
+        if (!labels[i]) continue;
+        var id = remap[labels[i]];
+        labels[i] = id;
+        var c = comps[id - 1];
+        c.n++; c.sx += x; c.sy += y;
+        if (x < c.minx) c.minx = x; if (x > c.maxx) c.maxx = x;
+        if (y < c.miny) c.miny = y; if (y > c.maxy) c.maxy = y;
+      }
+    }
+    return { labels: labels, comps: comps };
+  }
+
+  /* How many separate line crossings a scan through the blob meets. */
+  function crossings(labels, w, id, x0, y0, dx, dy, steps) {
+    var runs = 0, inside = false, gap = 0;
+    for (var s = 0; s < steps; s++) {
+      var x = x0 + dx * s, y = y0 + dy * s;
+      var on = labels[y * w + x] === id;
+      if (on) { if (!inside && gap >= 2) runs++; if (!inside && runs === 0) runs = 1; inside = true; gap = 0; }
+      else { inside = false; gap++; }
+    }
+    return runs;
+  }
+
+  function fitLine(pts) {
+    // Least squares v = a*u + b, dropping outliers twice.
+    var use = pts, a = 0, b = 0;
+    for (var pass = 0; pass < 3; pass++) {
+      var n = use.length, su = 0, sv = 0, suu = 0, suv = 0, i;
+      if (n < 2) break;
+      for (i = 0; i < n; i++) { su += use[i][0]; sv += use[i][1]; suu += use[i][0] * use[i][0]; suv += use[i][0] * use[i][1]; }
+      var den = n * suu - su * su;
+      if (Math.abs(den) < 1e-9) break;
+      a = (n * suv - su * sv) / den;
+      b = (sv - a * su) / n;
+      var res = [];
+      for (i = 0; i < pts.length; i++) res.push(Math.abs(pts[i][1] - (a * pts[i][0] + b)));
+      var sorted = res.slice().sort(function (p, q) { return p - q; });
+      var lim = Math.max(1.5, sorted[Math.floor(sorted.length / 2)] * 2.5);
+      use = [];
+      for (i = 0; i < pts.length; i++) if (res[i] <= lim) use.push(pts[i]);
+    }
+    return { a: a, b: b };
+  }
+
+  /* Corners of the grid blob: rough corners from extreme points, then
+   * straight lines fitted to each outer edge and intersected. */
+  function blobCorners(labels, w, h, c) {
+    var id = c.id, x, y, i;
+    var best = [null, null, null, null], score = [-Infinity, -Infinity, -Infinity, -Infinity];
+    var colTop = {}, colBot = {}, rowLeft = {}, rowRight = {};
+    for (y = c.miny; y <= c.maxy; y++) {
+      for (x = c.minx; x <= c.maxx; x++) {
+        if (labels[y * w + x] !== id) continue;
+        var s = [-x - y, x - y, x + y, -x + y]; // tl, tr, br, bl
+        for (i = 0; i < 4; i++) if (s[i] > score[i]) { score[i] = s[i]; best[i] = [x, y]; }
+        if (colTop[x] === undefined) colTop[x] = y;
+        colBot[x] = y;
+        if (rowLeft[y] === undefined) rowLeft[y] = x;
+        rowRight[y] = x;
+      }
+    }
+    var tl = best[0], tr = best[1], br = best[2], bl = best[3];
+    function side(from, to, table, horizontal) {
+      var pts = [], a = horizontal ? from[0] : from[1], b = horizontal ? to[0] : to[1];
+      var lo = Math.min(a, b), hi = Math.max(a, b), span = hi - lo;
+      for (var u = Math.round(lo + span * 0.1); u <= hi - span * 0.1; u++) {
+        if (table[u] !== undefined) pts.push([u, table[u]]);
+      }
+      return pts.length >= 5 ? fitLine(pts) : null;
+    }
+    var top = side(tl, tr, colTop, true), bot = side(bl, br, colBot, true);
+    var left = side(tl, bl, rowLeft, false), right = side(tr, br, rowRight, false);
+    if (!top || !bot || !left || !right) return [tl, tr, br, bl];
+    // horizontal: y = a x + b ; vertical: x = a y + b
+    function meet(hz, vt) {
+      var yy = (hz.a * vt.b + hz.b) / (1 - hz.a * vt.a);
+      return [vt.a * yy + vt.b, yy];
+    }
+    var refined = [meet(top, left), meet(top, right), meet(bot, right), meet(bot, left)];
+    // Keep the refined corners only if they stay near the rough ones.
+    var size = Math.max(c.maxx - c.minx, c.maxy - c.miny);
+    var rough = [tl, tr, br, bl];
+    for (i = 0; i < 4; i++) {
+      var dx = refined[i][0] - rough[i][0], dy = refined[i][1] - rough[i][1];
+      if (!(dx * dx + dy * dy < size * size * 0.01)) refined[i] = rough[i];
+    }
+    return refined;
+  }
+
+  /* Find the grid's four corners [tl, tr, br, bl] in image coordinates,
+   * or null. */
+  function findGrid(img) {
+    var small = downscale(img, 700);
+    var w = small.width, h = small.height;
+    var g = gray(small);
+    var win = Math.max(15, Math.round(Math.min(w, h) / 25)) | 1;
+    var bin = adaptiveThreshold(g, w, h, win, 6);
+    var cc = components(bin, w, h);
+    var minSide = Math.min(w, h) * 0.2;
+    var cands = cc.comps.filter(function (c) {
+      var bw = c.maxx - c.minx + 1, bh = c.maxy - c.miny + 1;
+      if (bw < minSide || bh < minSide) return false;
+      if (Math.max(bw, bh) / Math.min(bw, bh) > 2.5) return false;
+      var dens = c.n / (bw * bh);
+      return dens > 0.01 && dens < 0.6;
+    });
+    cands.sort(function (a, b) {
+      return (b.maxx - b.minx) * (b.maxy - b.miny) - (a.maxx - a.minx) * (a.maxy - a.miny);
+    });
+    for (var k = 0; k < Math.min(cands.length, 10); k++) {
+      var c = cands[k], bw = c.maxx - c.minx + 1, bh = c.maxy - c.miny + 1;
+      var hx = 0, vy = 0;
+      for (var f = 0.3; f <= 0.71; f += 0.2) {
+        hx = Math.max(hx, crossings(cc.labels, w, c.id, c.minx, Math.round(c.miny + f * bh), 1, 0, bw));
+        vy = Math.max(vy, crossings(cc.labels, w, c.id, Math.round(c.minx + f * bw), c.miny, 0, 1, bh));
+      }
+      if (hx >= 4 && vy >= 4) {
+        var corners = blobCorners(cc.labels, w, h, c);
+        var s = small.scale;
+        return corners.map(function (p) { return [(p[0] + 0.5) * s, (p[1] + 0.5) * s]; });
+      }
+    }
+    return null;
+  }
+
+  /* 3x3 homography mapping (u,v) in `from` to (x,y) in `to` (4 points each). */
+  function homography(from, to) {
+    var A = [], i;
+    for (i = 0; i < 4; i++) {
+      var u = from[i][0], v = from[i][1], x = to[i][0], y = to[i][1];
+      A.push([u, v, 1, 0, 0, 0, -u * x, -v * x, x]);
+      A.push([0, 0, 0, u, v, 1, -u * y, -v * y, y]);
+    }
+    for (var col = 0; col < 8; col++) {
+      var piv = col;
+      for (i = col + 1; i < 8; i++) if (Math.abs(A[i][col]) > Math.abs(A[piv][col])) piv = i;
+      var t = A[col]; A[col] = A[piv]; A[piv] = t;
+      for (i = 0; i < 8; i++) {
+        if (i === col) continue;
+        var f = A[i][col] / A[col][col];
+        for (var j = col; j < 9; j++) A[i][j] -= f * A[col][j];
+      }
+    }
+    var h = [];
+    for (i = 0; i < 8; i++) h.push(A[i][8] / A[i][i]);
+    h.push(1);
+    return h;
+  }
+
+  /* Straighten the board into an S x S RGBA image. */
+  function warp(img, corners, S) {
+    var H = homography([[0, 0], [S, 0], [S, S], [0, S]], corners);
+    var out = new Uint8ClampedArray(S * S * 4), d = img.data, w = img.width, h = img.height;
+    for (var v = 0; v < S; v++) {
+      for (var u = 0; u < S; u++) {
+        var uu = u + 0.5, vv = v + 0.5;
+        var z = H[6] * uu + H[7] * vv + H[8];
+        var x = (H[0] * uu + H[1] * vv + H[2]) / z - 0.5;
+        var y = (H[3] * uu + H[4] * vv + H[5]) / z - 0.5;
+        var o = (v * S + u) * 4;
+        if (x < 0 || y < 0 || x >= w - 1 || y >= h - 1) {
+          out[o] = out[o + 1] = out[o + 2] = 255; out[o + 3] = 255;
+          continue;
+        }
+        var x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0;
+        var k = (y0 * w + x0) * 4, k2 = k + w * 4;
+        for (var ch = 0; ch < 3; ch++) {
+          var top = d[k + ch] + (d[k + 4 + ch] - d[k + ch]) * fx;
+          var bot = d[k2 + ch] + (d[k2 + 4 + ch] - d[k2 + ch]) * fx;
+          out[o + ch] = top + (bot - top) * fy;
+        }
+        out[o + 3] = 255;
+      }
+    }
+    return { data: out, width: S, height: S };
+  }
+
+  /* Dark-pixel profiles of the straightened board, rows and columns. */
+  function profiles(warped) {
+    var S = warped.width, g = gray(warped);
+    var bin = adaptiveThreshold(g, S, S, (Math.round(S / 30) | 1), 8);
+    var rows = new Float64Array(S), cols = new Float64Array(S);
+    for (var y = 0; y < S; y++) {
+      for (var x = 0; x < S; x++) {
+        if (bin[y * S + x]) { rows[y]++; cols[x]++; }
+      }
+    }
+    for (var i = 0; i < S; i++) { rows[i] /= S; cols[i] /= S; }
+    return { rows: rows, cols: cols };
+  }
+
+  function peakNear(p, at, radius) {
+    var S = p.length, best = -1, bestPos = Math.round(at);
+    for (var i = Math.max(0, Math.round(at - radius)); i <= Math.min(S - 1, Math.round(at + radius)); i++) {
+      // a line is a few pixels thick: sum a small window
+      var s = p[i] + (i > 0 ? p[i - 1] : 0) + (i < S - 1 ? p[i + 1] : 0);
+      if (s > best) { best = s; bestPos = i; }
+    }
+    return { pos: bestPos, strength: best / 3 };
+  }
+
+  function median(a) {
+    var s = a.slice().sort(function (p, q) { return p - q; });
+    return s.length ? s[Math.floor(s.length / 2)] : 0;
+  }
+
+  /* Ink in a line near `at`: profile summed across it, minus the
+   * background level just beside it. */
+  function lineMass(p, at, S) {
+    var pk = peakNear(p, at, S * 0.02).pos, r = Math.max(2, Math.round(S * 0.012));
+    var side = [];
+    for (var i = pk - 3 * r; i <= pk + 3 * r; i++) {
+      if (i >= 0 && i < p.length && Math.abs(i - pk) > r) side.push(p[i]);
+    }
+    var base = median(side), m = 0;
+    for (i = pk - r; i <= pk + r; i++) if (i >= 0 && i < p.length) m += Math.max(0, p[i] - base);
+    return m;
+  }
+
+  /* Guess the board size from where the grid lines are. */
+  function detectSize(prof, S) {
+    var sizes = [4, 6, 9, 16], scores = {}, best = 9, bestScore = -Infinity;
+    var base = median(Array.prototype.slice.call(prof.rows).concat(Array.prototype.slice.call(prof.cols)));
+    for (var k = 0; k < sizes.length; k++) {
+      var n = sizes[k], st = [];
+      for (var i = 1; i < n; i++) {
+        st.push(peakNear(prof.rows, i * S / n, S * 0.012).strength - base);
+        st.push(peakNear(prof.cols, i * S / n, S * 0.012).strength - base);
+      }
+      // The weaker lines decide: every expected line must really be there.
+      st.sort(function (a, b) { return a - b; });
+      var score = st[Math.floor(st.length * 0.25)];
+      scores[n] = score;
+      if (score > bestScore * 1.15 || (score > bestScore * 0.85 && n > best)) {
+        if (score > bestScore) bestScore = score;
+        best = n;
+      }
+    }
+    // A 16x16 board's box lines are a 4x4 grid, usually drawn thicker than
+    // its other lines, so 4x4 can win above. It's 16x16 if the lines that
+    // only 16x16 has (not on the 4x4 grid) are clearly there too.
+    if (best === 4) {
+      var thin = [];
+      for (i = 1; i < 16; i++) {
+        if (i % 4 === 0) continue;
+        thin.push(peakNear(prof.rows, i * S / 16, S * 0.012).strength - base);
+        thin.push(peakNear(prof.cols, i * S / 16, S * 0.012).strength - base);
+      }
+      thin.sort(function (a, b) { return a - b; });
+      var thinScore = thin[Math.floor(thin.length * 0.25)];
+      scores.thin16 = thinScore;
+      // Real 4x4 boards scored up to 0.054 here, 16x16 ones mostly far more.
+      if (thinScore > THIN16) best = 16;
+    }
+    var shape = [3, 3];
+    if (best === 4) shape = [2, 2];
+    if (best === 16) shape = [4, 4];
+    if (best === 6) {
+      // 2x3 boxes have thick horizontal lines at 1/3, 2/3 and a thick
+      // vertical one at 1/2; 3x2 the other way round. Compare how much ink
+      // each line has (thickness), not just how dark its middle is.
+      var hT = (lineMass(prof.rows, S / 3, S) + lineMass(prof.rows, 2 * S / 3, S)) / 2;
+      var hH = lineMass(prof.rows, S / 2, S);
+      var vT = (lineMass(prof.cols, S / 3, S) + lineMass(prof.cols, 2 * S / 3, S)) / 2;
+      var vH = lineMass(prof.cols, S / 2, S);
+      var tall = (hH - hT) + (vT - vH); // > 0 means 3 rows x 2 cols boxes
+      shape = tall > 0.25 * Math.max(hT, hH, vT, vH) ? [3, 2] : [2, 3];
+    }
+    return { n: best, br: shape[0], bc: shape[1], scores: scores };
+  }
+
+  /* Positions of the n+1 grid lines along one axis. */
+  function linePositions(p, n) {
+    var S = p.length, cell = S / n, pos = [];
+    for (var i = 0; i <= n; i++) {
+      var at = i * cell;
+      var pk = peakNear(p, Math.min(S - 1, Math.max(0, at)), cell * 0.18);
+      pos.push(pk.strength > 0.15 ? pk.pos : Math.round(at));
+    }
+    // keep it monotonic and sane
+    for (i = 1; i <= n; i++) {
+      if (pos[i] - pos[i - 1] < cell * 0.6 || pos[i] - pos[i - 1] > cell * 1.4) pos[i] = Math.round(pos[i - 1] + cell);
+    }
+    return pos;
+  }
+
+  /* Otsu threshold of a histogram; returns {t, eta, lowMean, highMean}. */
+  function otsu(hist, total) {
+    var sum = 0, i;
+    for (i = 0; i < 256; i++) sum += i * hist[i];
+    var sumB = 0, wB = 0, best = -1, t = 127, mean = sum / total, varT = 0;
+    for (i = 0; i < 256; i++) varT += hist[i] * (i - mean) * (i - mean);
+    varT /= total;
+    var bestLo = 0, bestHi = 0;
+    for (i = 0; i < 256; i++) {
+      wB += hist[i];
+      if (!wB) continue;
+      var wF = total - wB;
+      if (!wF) break;
+      sumB += i * hist[i];
+      var mB = sumB / wB, mF = (sum - sumB) / wF;
+      var between = wB * wF * (mB - mF) * (mB - mF) / (total * total);
+      if (between > best) { best = between; t = i; bestLo = mB; bestHi = mF; }
+    }
+    return { t: t, eta: varT > 0 ? best / varT : 0, lowMean: bestLo, highMean: bestHi };
+  }
+
+  /* Read one cell of the straightened board. Returns
+   *   { empty: true }  or
+   *   { empty: false, feature: Float32Array(FEAT*FEAT), ink: [r,g,b], paper: [r,g,b], box: [x0,y0,x1,y1] } */
+  function readCell(warped, x0, y0, x1, y1) {
+    var S = warped.width, d = warped.data;
+    var cw = x1 - x0, ch = y1 - y0;
+    var inset = 0.1;
+    var ax = Math.round(x0 + cw * inset), ay = Math.round(y0 + ch * inset);
+    var bx = Math.round(x1 - cw * inset), by = Math.round(y1 - ch * inset);
+    var w = bx - ax, h = by - ay, n = w * h, x, y, i, c;
+    if (w < 6 || h < 6) return { empty: true };
+
+    // Pick the colour channel where the number stands out most.
+    var chans = [];
+    for (c = 0; c < 4; c++) chans.push(new Uint8Array(n));
+    for (y = 0; y < h; y++) {
+      for (x = 0; x < w; x++) {
+        var k = ((ay + y) * S + ax + x) * 4, j = y * w + x;
+        chans[0][j] = d[k]; chans[1][j] = d[k + 1]; chans[2][j] = d[k + 2];
+        chans[3][j] = (d[k] * 77 + d[k + 1] * 150 + d[k + 2] * 29) >> 8;
+      }
+    }
+    // Split the cell into ink and background. Try the whole cell first; if
+    // that only separates a coloured square from the board around it (the
+    // number merges into the square), split again inside the square alone.
+    var region = null, mask = null, cc = null, main = null, p, attempt;
+    for (attempt = 0; attempt < 2 && !main; attempt++) {
+      var best = null, bestCh = 0, total = 0;
+      for (c = 0; c < 4; c++) {
+        var hist = new Float64Array(256);
+        total = 0;
+        for (i = 0; i < n; i++) if (!region || region[i]) { hist[chans[c][i]]++; total++; }
+        if (total < n * 0.2) break;
+        var o = otsu(hist, total);
+        o.contrast = o.highMean - o.lowMean;
+        o.score = o.eta * o.contrast;
+        if (!best || o.score > best.score) { best = o; bestCh = c; }
+      }
+      if (!best || best.contrast < 28 || best.eta < 0.45) break;
+
+      // Ink is whichever side of the threshold is the minority.
+      var ch0 = chans[bestCh], dark = 0;
+      for (i = 0; i < n; i++) if ((!region || region[i]) && ch0[i] <= best.t) dark++;
+      var inkIsDark = dark <= total - dark;
+      mask = new Uint8Array(n);
+      for (i = 0; i < n; i++) mask[i] = (!region || region[i]) && (ch0[i] <= best.t) === inkIsDark ? 1 : 0;
+
+      cc = components(mask, w, h);
+      // How much of each blob lies in a band along the square's edge.
+      var edge = {}, bx0 = w * 0.12, bx1 = w * 0.88, by0 = h * 0.12, by1 = h * 0.88;
+      for (y = 0; y < h; y++) for (x = 0; x < w; x++) {
+        var lb = cc.labels[y * w + x];
+        if (lb && (x < bx0 || x > bx1 || y < by0 || y > by1)) edge[lb] = (edge[lb] || 0) + 1;
+      }
+      // The number: biggest blob near the middle that isn't a magnet edge or
+      // a grid line (those run along the border).
+      for (i = 0; i < cc.comps.length; i++) {
+        p = cc.comps[i];
+        var pw = p.maxx - p.minx + 1, ph = p.maxy - p.miny + 1;
+        if (p.n < n * 0.01) continue;
+        // Grid lines and magnet edges lie along the border. Handwriting may
+        // run over the edge of the square, but most of its ink is inside.
+        var touches = (p.minx === 0) + (p.miny === 0) + (p.maxx === w - 1) + (p.maxy === h - 1);
+        // Only strong ink gets this leeway: faint blobs over the edge are
+        // screen stripes or shadows (contrast 30-38 on the owner's photos;
+        // pen 59-91).
+        var alongEdge = (edge[p.id] || 0) > p.n * 0.5 || best.contrast < 50;
+        if ((pw > w * 0.92 || ph > h * 0.95 || touches >= 2) && alongEdge) continue;
+        if (pw > w * 0.92 && ph > h * 0.95) continue;
+        // a line straight across the middle (top to bottom or side to side)
+        if (p.miny === 0 && p.maxy === h - 1 && pw < w * 0.12) continue;
+        if (p.minx === 0 && p.maxx === w - 1 && ph < h * 0.12) continue;
+        var cx = p.sx / p.n, cy = p.sy / p.n;
+        if (Math.abs(cx - w / 2) > w * 0.3 || Math.abs(cy - h / 2) > h * 0.3) continue;
+        if (ph < h * 0.25) continue;
+        if (!main || p.n > main.n) main = p;
+      }
+      if (!main && !region) {
+        // The square: the side of the split that most of the middle is on.
+        var inner = 0, cnt = 0;
+        for (y = Math.floor(h * 0.3); y < h * 0.7; y++) for (x = Math.floor(w * 0.3); x < w * 0.7; x++) {
+          cnt++; if (mask[y * w + x]) inner++;
+        }
+        var squareIsMask = inner > cnt / 2;
+        region = new Uint8Array(n);
+        for (i = 0; i < n; i++) region[i] = (mask[i] === 1) === squareIsMask ? 1 : 0;
+      }
+    }
+    if (!main) return { empty: true };
+
+    // Add nearby pieces (a broken stroke) that sit within the number's box.
+    var keep = {}, mx0 = main.minx, my0 = main.miny, mx1 = main.maxx, my1 = main.maxy;
+    keep[main.id] = true;
+    var padX = (main.maxx - main.minx) * 0.25, padY = (main.maxy - main.miny) * 0.15;
+    for (i = 0; i < cc.comps.length; i++) {
+      p = cc.comps[i];
+      if (p === main || p.n < main.n * 0.04) continue;
+      if (p.minx >= main.minx - padX && p.maxx <= main.maxx + padX &&
+          p.miny >= main.miny - padY && p.maxy <= main.maxy + padY) {
+        keep[p.id] = true;
+        mx0 = Math.min(mx0, p.minx); my0 = Math.min(my0, p.miny);
+        mx1 = Math.max(mx1, p.maxx); my1 = Math.max(my1, p.maxy);
+      }
+    }
+
+    // Scale into FIT x FIT keeping its shape, centred in FEAT x FEAT,
+    // averaging 4x4 samples per output pixel.
+    var bw = mx1 - mx0 + 1, bh = my1 - my0 + 1;
+    var scale = FIT / Math.max(bw, bh);
+    var offX = (FEAT - bw * scale) / 2, offY = (FEAT - bh * scale) / 2;
+    var feat = new Float32Array(FEAT * FEAT);
+    var SS = 4;
+    for (var oy = 0; oy < FEAT; oy++) {
+      for (var ox = 0; ox < FEAT; ox++) {
+        var acc = 0;
+        for (var sy = 0; sy < SS; sy++) {
+          var srcY = Math.floor(my0 + (oy + (sy + 0.5) / SS - offY) / scale);
+          if (srcY < my0 || srcY > my1) continue;
+          for (var sx = 0; sx < SS; sx++) {
+            var srcX = Math.floor(mx0 + (ox + (sx + 0.5) / SS - offX) / scale);
+            if (srcX < mx0 || srcX > mx1) continue;
+            if (keep[cc.labels[srcY * w + srcX]]) acc++;
+          }
+        }
+        feat[oy * FEAT + ox] = acc / (SS * SS);
+      }
+    }
+
+    // Average colours of the ink and of the paper around it.
+    var ink = [0, 0, 0], paper = [0, 0, 0], ni = 0, np = 0;
+    for (y = 0; y < h; y++) {
+      for (x = 0; x < w; x++) {
+        k = ((ay + y) * S + ax + x) * 4;
+        var lab = cc.labels[y * w + x];
+        if (lab && keep[lab]) { ink[0] += d[k]; ink[1] += d[k + 1]; ink[2] += d[k + 2]; ni++; }
+        else if (!mask[y * w + x]) { paper[0] += d[k]; paper[1] += d[k + 1]; paper[2] += d[k + 2]; np++; }
+      }
+    }
+    for (c = 0; c < 3; c++) { ink[c] /= Math.max(1, ni); paper[c] /= Math.max(1, np); }
+    return {
+      empty: false, feature: feat, ink: ink, paper: paper,
+      box: [ax + mx0, ay + my0, ax + mx1 + 1, ay + my1 + 1]
+    };
+  }
+
+  /* Whole pipeline on a straightened board. size: 'auto' or 4/6/9. */
+  /* ---------------------------------------------------------- bent pages
+   * A folded newspaper or a curled page can't be flattened by one
+   * straightening. So follow the real grid lines: in each of STRIPS strips
+   * across the board, find the best set of n+1 lines (gaps 0.6-1.5 of a
+   * cell), join them into a mesh, and flatten each square on its own. */
+  var STRIPS = 9;
+  // Flatten only when the plain grid check is this weak. On the owner's
+  // photos, flat boards that read well scored 0.21 or more; a folded
+  // newspaper 0.06-0.10; 0.15 hurt some generated boards.
+  var WEAK_GRID = 0.12;
+  // 16x16 rather than 4x4 when the lines only 16x16 has score above this
+  // (generated 4x4 boards: at most 0.054; 16x16: mostly 0.08 to 0.7).
+  var THIN16 = 0.07;
+
+  function stripProfiles(warped) {
+    var S = warped.width, g = gray(warped);
+    var bin = adaptiveThreshold(g, S, S, (Math.round(S / 30) | 1), 8);
+    var rows = [], cols = [], k, x, y, w = S / STRIPS;
+    for (k = 0; k < STRIPS; k++) { rows.push(new Float64Array(S)); cols.push(new Float64Array(S)); }
+    for (y = 0; y < S; y++) {
+      var ky = Math.min(STRIPS - 1, Math.floor(y / w));
+      for (x = 0; x < S; x++) {
+        if (!bin[y * S + x]) continue;
+        rows[Math.min(STRIPS - 1, Math.floor(x / w))][y]++;
+        cols[ky][x]++;
+      }
+    }
+    for (k = 0; k < STRIPS; k++) for (y = 0; y < S; y++) { rows[k][y] /= w; cols[k][y] /= w; }
+    return { rows: rows, cols: cols };
+  }
+
+  /* Best n+1 line positions along one strip's profile. */
+  function traceStrip(p, n) {
+    var S = p.length, cell = S / n, i, y, g;
+    var gmin = Math.round(cell * 0.6), gmax = Math.round(cell * 1.5), edge = Math.round(cell * 0.35);
+    var s = new Float64Array(S);
+    for (y = 0; y < S; y++) s[y] = (p[y] + (y > 0 ? p[y - 1] : 0) + (y < S - 1 ? p[y + 1] : 0)) / 3;
+    var pen = [];
+    for (g = 0; g <= gmax; g++) { var lr = g ? Math.log(g / cell) : 0; pen.push(0.15 * lr * lr); }
+    var NEG = -1e9, prev = new Float64Array(S), cur, back = [];
+    for (y = 0; y < S; y++) prev[y] = y <= edge ? s[y] : NEG;
+    for (i = 1; i <= n; i++) {
+      cur = new Float64Array(S);
+      var bk = new Int32Array(S);
+      for (y = 0; y < S; y++) {
+        var best = NEG, arg = -1;
+        for (g = gmin; g <= gmax && g <= y; g++) {
+          var v = prev[y - g] - pen[g];
+          if (v > best) { best = v; arg = y - g; }
+        }
+        cur[y] = best > NEG / 2 ? best + s[y] : NEG;
+        bk[y] = arg;
+      }
+      back.push(bk);
+      prev = cur;
+    }
+    var end = -1, bestEnd = NEG;
+    for (y = S - 1 - edge; y < S; y++) if (prev[y] > bestEnd) { bestEnd = prev[y]; end = y; }
+    if (end < 0) return null;
+    var pos = [end];
+    for (i = n - 1; i >= 0; i--) pos.unshift(back[i][pos[0]]);
+    // Strongest mark inside each square, away from its lines: a real grid
+    // line there means the size is too small.
+    var inner = [];
+    for (i = 0; i < n; i++) {
+      var gap = pos[i + 1] - pos[i], mx = 0;
+      for (y = Math.round(pos[i] + gap * 0.2); y <= Math.round(pos[i + 1] - gap * 0.2); y++) if (s[y] > mx) mx = s[y];
+      inner.push(mx);
+    }
+    var base = median(Array.prototype.slice.call(p));
+    return { pos: pos, str: pos.map(function (q) { return s[q]; }), inner: inner.map(function (v) { return v - base; }), base: base };
+  }
+
+  function traceAll(sp, n) {
+    var H = [], Vv = [], st = [], inner = [], k, i;
+    for (i = 0; i <= n; i++) { H.push([]); Vv.push([]); }
+    for (k = 0; k < STRIPS; k++) {
+      var a = traceStrip(sp.rows[k], n), b = traceStrip(sp.cols[k], n);
+      if (!a || !b) return null;
+      for (i = 0; i <= n; i++) { H[i].push(a.pos[i]); Vv[i].push(b.pos[i]); }
+      for (i = 1; i < n; i++) { st.push(a.str[i] - a.base); st.push(b.str[i] - b.base); }
+      inner = inner.concat(a.inner, b.inner);
+    }
+    st.sort(function (x, y) { return x - y; });
+    inner.sort(function (x, y) { return x - y; });
+    // One strip fooled by a number: median with its neighbours.
+    function smooth(L) {
+      return L.map(function (v, k2) {
+        if (k2 === 0 || k2 === L.length - 1) return v;
+        return median([L[k2 - 1], v, L[k2 + 1]]);
+      });
+    }
+    return { n: n, H: H.map(smooth), V: Vv.map(smooth), score: st[Math.floor(st.length * 0.25)] - inner[Math.floor(inner.length * 0.75)] };
+  }
+
+  /* Value of a traced line at position t along it (linear between strip
+   * centres, extended past the ends). */
+  function lineAt(vals, t, S) {
+    var w = S / STRIPS, f = t / w - 0.5, k = Math.max(0, Math.min(STRIPS - 2, Math.floor(f)));
+    return vals[k] + (vals[k + 1] - vals[k]) * (f - k);
+  }
+
+  function rectify(warped, m) {
+    var S = warped.width, n = m.n, c = S / n, i, j, it;
+    var P = [];
+    for (i = 0; i <= n; i++) {
+      P.push([]);
+      for (j = 0; j <= n; j++) {
+        var x = j * c, y = i * c;
+        for (it = 0; it < 4; it++) { y = lineAt(m.H[i], x, S); x = lineAt(m.V[j], y, S); }
+        P[i].push([x, y]);
+      }
+    }
+    var out = new Uint8ClampedArray(S * S * 4), d = warped.data;
+    for (i = 0; i < n; i++) {
+      for (j = 0; j < n; j++) {
+        var Hm = homography([[0, 0], [c, 0], [c, c], [0, c]], [P[i][j], P[i][j + 1], P[i + 1][j + 1], P[i + 1][j]]);
+        var v0 = Math.round(i * c), v1 = Math.round((i + 1) * c), u0 = Math.round(j * c), u1 = Math.round((j + 1) * c);
+        for (var v = v0; v < v1; v++) {
+          for (var u = u0; u < u1; u++) {
+            var uu = u + 0.5 - j * c, vv = v + 0.5 - i * c;
+            var z = Hm[6] * uu + Hm[7] * vv + Hm[8];
+            var sx = (Hm[0] * uu + Hm[1] * vv + Hm[2]) / z - 0.5, sy = (Hm[3] * uu + Hm[4] * vv + Hm[5]) / z - 0.5;
+            var o = (v * S + u) * 4;
+            out[o + 3] = 255;
+            if (sx < 0 || sy < 0 || sx >= S - 1 || sy >= S - 1) { out[o] = out[o + 1] = out[o + 2] = 255; continue; }
+            var x0 = sx | 0, y0 = sy | 0, fx = sx - x0, fy = sy - y0, q = (y0 * S + x0) * 4, q2 = q + S * 4;
+            for (var ch = 0; ch < 3; ch++) {
+              var top = d[q + ch] + (d[q + 4 + ch] - d[q + ch]) * fx;
+              var bot = d[q2 + ch] + (d[q2 + 4 + ch] - d[q2 + ch]) * fx;
+              out[o + ch] = top + (bot - top) * fy;
+            }
+          }
+        }
+      }
+    }
+    return { data: out, width: S, height: S };
+  }
+
+  /* Size from the traced lines (larger size wins near-ties, as in
+   * detectSize), and the board flattened square by square. */
+  function flattenBoard(warped, size) {
+    var sp = stripProfiles(warped), sizes = size ? [size] : [4, 6, 9, 16], best = null, scores = {};
+    for (var k = 0; k < sizes.length; k++) {
+      var m = traceAll(sp, sizes[k]);
+      if (!m) continue;
+      scores[sizes[k]] = m.score;
+      if (!best || m.score > best.score * 1.15 || (m.score > best.score * 0.85 && m.n > best.n)) {
+        if (best && m.score < best.score) m.score = best.score;
+        best = m;
+      }
+    }
+    if (!best) return null;
+    return { n: best.n, image: rectify(warped, best), scores: scores };
+  }
+
+  function readBoard(warped, size) {
+    var forced = size && size !== 'auto' ? +size : 0;
+    var S = warped.width;
+    var prof = profiles(warped);
+    var plain = detectSize(prof, S);
+    var info;
+    // A weak grid may be a bent page: follow the real lines instead.
+    var flat = plain.scores[forced || plain.n] < WEAK_GRID ? flattenBoard(warped, forced || (plain.n === 16 ? 16 : 0)) : null;
+    if (flat) {
+      warped = flat.image;
+      prof = profiles(warped);
+      plain = detectSize(prof, S);
+    }
+    if (forced || flat) {
+      var n = forced || flat.n, shape = n === 4 ? [2, 2] : n === 6 ? [2, 3] : n === 16 ? [4, 4] : [3, 3];
+      info = { n: n, br: shape[0], bc: shape[1], scores: flat ? flat.scores : plain.scores };
+      if (n === 6 && plain.n === 6) { info.br = plain.br; info.bc = plain.bc; }
+    } else {
+      info = plain;
+    }
+    var ys = linePositions(prof.rows, info.n), xs = linePositions(prof.cols, info.n);
+    var cells = [];
+    for (var r = 0; r < info.n; r++) {
+      for (var c = 0; c < info.n; c++) {
+        var cell = readCell(warped, xs[c], ys[r], xs[c + 1], ys[r + 1]);
+        cell.rect = [xs[c], ys[r], xs[c + 1], ys[r + 1]];
+        cells.push(cell);
+      }
+    }
+    return { n: info.n, br: info.br, bc: info.bc, xs: xs, ys: ys, cells: cells, scores: info.scores, image: warped };
+  }
+
+  /* Split the numbers into two colour groups (e.g. purple starting numbers
+   * vs blue ones) when the colours clearly differ. Returns
+   *   { groups: [0/1 or -1 per cell], colors: [[r,g,b],[r,g,b]] } or null. */
+  /* 2-means on points; returns {lab, cA, cB, ratio} or null. Starts from a
+   * split at the median along the direction the points spread most, which
+   * one odd point (glare on one square) can't hijack. */
+  function twoMeans(pts) {
+    var D = pts[0].length, n = pts.length, i, k;
+    function dist(p, q) { var s = 0; for (var z = 0; z < D; z++) s += (p[z] - q[z]) * (p[z] - q[z]); return s; }
+    var mean = [], vr = [];
+    for (k = 0; k < D; k++) { mean.push(0); vr.push(0); }
+    for (i = 0; i < n; i++) for (k = 0; k < D; k++) mean[k] += pts[i][k] / n;
+    for (i = 0; i < n; i++) for (k = 0; k < D; k++) vr[k] += (pts[i][k] - mean[k]) * (pts[i][k] - mean[k]);
+    var ax = 0;
+    for (k = 1; k < D; k++) if (vr[k] > vr[ax]) ax = k;
+    var vals = pts.map(function (p) { return p[ax]; }).sort(function (x, y) { return x - y; });
+    var cut = vals[n >> 1], lab = [];
+    for (i = 0; i < n; i++) lab.push(pts[i][ax] >= cut ? 1 : 0);
+    var cA, cB, nA, nB;
+    for (var it = 0; it < 15; it++) {
+      cA = []; cB = []; nA = 0; nB = 0;
+      for (k = 0; k < D; k++) { cA.push(0); cB.push(0); }
+      for (i = 0; i < n; i++) {
+        var t = lab[i] ? cB : cA;
+        for (k = 0; k < D; k++) t[k] += pts[i][k];
+        if (lab[i]) nB++; else nA++;
+      }
+      if (!nA || !nB) return null;
+      for (k = 0; k < D; k++) { cA[k] /= nA; cB[k] /= nB; }
+      var changed = false;
+      for (i = 0; i < n; i++) {
+        var l = dist(pts[i], cA) <= dist(pts[i], cB) ? 0 : 1;
+        if (l !== lab[i]) { lab[i] = l; changed = true; }
+      }
+      if (!changed) break;
+    }
+    if (nA < 2 || nB < 2) return null;
+    var within = 0;
+    for (i = 0; i < n; i++) within += dist(pts[i], lab[i] ? cB : cA);
+    within /= n;
+    var between = dist(cA, cB);
+    if (between < 0.01) return null;
+    return { lab: lab, ratio: between / Math.max(within, 1e-6), between: between };
+  }
+
+  var MIN_SQUARE_COLOUR = 0.15;
+
+  function colorGroups(cells, br, bc) {
+    var idx = [], i, n = Math.round(Math.sqrt(cells.length));
+    if (!br) { br = Math.floor(Math.sqrt(n)); while (n % br) br--; bc = n / br; }
+    // Coloured squares (purple and blue) are strongly coloured; plain
+    // white tiles with a faint tint are not, and their tint means nothing.
+    function bothColoured(lab) {
+      var m = [[0, 0, 0], [0, 0, 0]], c = [0, 0], k, z;
+      for (k = 0; k < idx.length; k++) { for (z = 0; z < 3; z++) m[lab[k]][z] += sets.paper[k][z]; c[lab[k]]++; }
+      return [0, 1].every(function (g) {
+        var q = 0;
+        for (z = 0; z < 3; z++) q += (m[g][z] / c[g]) * (m[g][z] / c[g]);
+        return Math.sqrt(q) >= MIN_SQUARE_COLOUR;
+      });
+    }
+    // Printed puzzles often shade whole boxes: a split by square colour
+    // that just follows the boxes isn't starting vs added pieces.
+    function followsBoxes(lab) {
+      var box = {}, k;
+      for (k = 0; k < idx.length; k++) {
+        var r = Math.floor(idx[k] / n), c = idx[k] % n, key = Math.floor(r / br) + ':' + Math.floor(c / bc);
+        (box[key] = box[key] || [0, 0])[lab[k]]++;
+      }
+      var mixed = 0;
+      Object.keys(box).forEach(function (key) { if (Math.min(box[key][0], box[key][1]) > 0) mixed++; });
+      return mixed <= 1;
+    }
+    // Starting pieces may differ by ink colour, by the square's own colour
+    // (e.g. purple squares), or both. Colours are taken relative to
+    // brightness, so overall lighting matters less.
+    var sets = { paper: [], both: [] };
+    for (i = 0; i < cells.length; i++) {
+      var c = cells[i];
+      if (c.empty) continue;
+      var s = (c.paper[0] + c.paper[1] + c.paper[2]) / 3 || 1;
+      var im = (c.ink[0] + c.ink[1] + c.ink[2]) / 3 || 1;
+      var pc = [(c.paper[0] - s) / s, (c.paper[1] - s) / s, (c.paper[2] - s) / s];
+      var ic = [(c.ink[0] - im) / im, (c.ink[1] - im) / im, (c.ink[2] - im) / im];
+      sets.paper.push(pc);
+      sets.both.push(ic.concat([im / s], pc));
+      idx.push(i);
+    }
+    if (idx.length < 4) return null;
+    // Everything together first (the usual case). If noise muddies that,
+    // e.g. ink colour on a photo of a screen, try the squares' own colour
+    // alone: purple vs blue magnets.
+    var best = twoMeans(sets.both);
+    if (!best || best.ratio < 9) {
+      best = twoMeans(sets.paper);
+      if (best && (best.ratio < 9 || followsBoxes(best.lab) || !bothColoured(best.lab))) best = null;
+    }
+    if (!best) return null;
+    var lab = best.lab;
+    var groups = [], cols = [[0, 0, 0], [0, 0, 0]], papers = [[0, 0, 0], [0, 0, 0]], cnt = [0, 0], k2;
+    for (i = 0; i < cells.length; i++) groups.push(-1);
+    for (i = 0; i < idx.length; i++) {
+      groups[idx[i]] = lab[i];
+      var ink = cells[idx[i]].ink, paper = cells[idx[i]].paper;
+      for (k2 = 0; k2 < 3; k2++) { cols[lab[i]][k2] += ink[k2]; papers[lab[i]][k2] += paper[k2]; }
+      cnt[lab[i]]++;
+    }
+    for (k2 = 0; k2 < 3; k2++) {
+      cols[0][k2] /= cnt[0]; cols[1][k2] /= cnt[1]; papers[0][k2] /= cnt[0]; papers[1][k2] /= cnt[1];
+    }
+    // colors: ink of each group; papers: the squares' own colour
+    return { groups: groups, colors: cols, papers: papers, separation: best.ratio };
+  }
+
+  var api = {
+    FEAT: FEAT,
+    gray: gray,
+    downscale: downscale,
+    adaptiveThreshold: adaptiveThreshold,
+    components: components,
+    findGrid: findGrid,
+    homography: homography,
+    warp: warp,
+    profiles: profiles,
+    detectSize: detectSize,
+    readCell: readCell,
+    readBoard: readBoard,
+    blobCorners: blobCorners,
+    median: median,
+    colorGroups: colorGroups
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  else root.SudokuVision = api;
+})(this);

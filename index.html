@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Sudoku">
+<meta name="theme-color" content="#5b3cc4">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<title>Sudoku Manager</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; background: #f4f1fb; color: #222; font-family: -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  body { -webkit-text-size-adjust: 100%; }
+  .screen { display: none; padding: 16px; max-width: 720px; margin: 0 auto; }
+  .screen.on { display: block; }
+  h1 { color: #5b3cc4; font-size: 30px; margin: 8px 0 4px; }
+  p { font-size: 17px; line-height: 1.4; }
+  .btn { display: block; width: 100%; margin: 12px 0; padding: 16px; border: 0; border-radius: 14px; background: #fff; color: #5b3cc4; font-size: 19px; font-weight: bold; text-align: center; box-shadow: 0 2px 6px rgba(0,0,0,.12); cursor: pointer; position: relative; overflow: hidden; font-family: inherit; }
+  .btn.main { background: #5b3cc4; color: #fff; font-size: 24px; padding: 26px 16px; }
+  .btn input[type=file] { position: absolute; left: 0; top: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 100px; }
+  .row { display: -webkit-box; display: -webkit-flex; display: flex; margin: 0 -5px; }
+  .row .btn { margin: 8px 5px; padding: 12px 6px; font-size: 15px; -webkit-box-flex: 1; -webkit-flex: 1; flex: 1; }
+  .small { font-size: 14px; color: #666; }
+  select { font-size: 17px; padding: 6px; border-radius: 8px; }
+  #verdict { border-radius: 14px; padding: 14px 16px; font-size: 20px; font-weight: bold; margin-bottom: 12px; line-height: 1.35; }
+  #verdict.good { background: #dff5e3; color: #17652a; }
+  #verdict.bad { background: #fde2e2; color: #a01818; }
+  #verdict.warn { background: #fff3cd; color: #7a5a00; }
+  #verdict ul { margin: 8px 0 0; padding-left: 22px; font-size: 16px; font-weight: normal; }
+  #boardWrap { position: relative; background: #fff; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
+  #boardCanvas { display: block; width: 100%; height: auto; touch-action: manipulation; }
+  .legend { font-size: 14px; color: #444; margin: 10px 2px; line-height: 1.8; }
+  .sw { display: inline-block; width: 16px; height: 16px; border-radius: 4px; vertical-align: -3px; margin-right: 4px; border: 2px solid transparent; }
+  .panel { background: #fff; border-radius: 12px; padding: 12px 14px; margin-top: 12px; box-shadow: 0 1px 4px rgba(0,0,0,.08); font-size: 16px; }
+  .panel label { display: block; margin: 8px 0; }
+  .chip { display: inline-block; padding: 8px 12px; margin: 4px 4px 4px 0; border-radius: 20px; border: 2px solid #ccc; background: #fff; font-size: 16px; font-family: inherit; }
+  .chip.sel { border-color: #5b3cc4; background: #efe9ff; }
+  .chip .tile { display: inline-block; width: 22px; height: 22px; line-height: 22px; border-radius: 4px; text-align: center; font-weight: bold; font-size: 15px; vertical-align: middle; margin-right: 6px; }
+  .chip .dot { display: inline-block; width: 14px; height: 14px; border-radius: 7px; vertical-align: -2px; margin-right: 6px; }
+  #busy { display: none; position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(255,255,255,.85); z-index: 20; text-align: center; padding-top: 40%; font-size: 22px; color: #5b3cc4; font-weight: bold; }
+  #busy.on { display: block; }
+  #picker { display: none; position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0,0,0,.45); z-index: 30; }
+  #picker.on { display: block; }
+  #pickerBox { background: #fff; border-radius: 18px; max-width: 420px; margin: 12% auto 0; padding: 16px; width: 92%; }
+  #pickerTitle { font-size: 18px; font-weight: bold; margin-bottom: 10px; }
+  #pickerDigits button { width: 30%; margin: 1.5%; padding: 14px 0; font-size: 26px; font-weight: bold; border-radius: 12px; border: 2px solid #ddd; background: #faf9ff; font-family: inherit; }
+  #pickerDigits button .ball { display: inline-block; width: 34px; height: 34px; border-radius: 17px; vertical-align: middle; box-shadow: inset -4px -5px 8px rgba(0,0,0,.25); }
+  #pickerDigits.many button { width: 22%; padding: 10px 0; font-size: 22px; }
+  #pickerDigits button.cur { border-color: #5b3cc4; background: #efe9ff; }
+  #live video { width: 100%; display: block; border-radius: 10px; background: #000; }
+  #liveWrap { position: relative; }
+  #liveOverlay { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+  #cornerWrap { position: relative; touch-action: none; }
+  #cornerCanvas { width: 100%; display: block; touch-action: none; border-radius: 8px; }
+  .err { color: #a01818; font-weight: bold; }
+  details { margin-top: 18px; font-size: 16px; }
+  .back { border: 0; background: none; color: #5b3cc4; font-size: 17px; padding: 6px 0; font-family: inherit; cursor: pointer; }
+  .boardBox { background: #fff; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
+  .boardBox canvas { display: block; }
+  .warnPanel { background: #fff3cd; color: #7a5a00; margin: 0 0 12px; }
+  input[type=range] { width: 100%; margin: 10px 0; }
+  summary { font-weight: bold; color: #5b3cc4; cursor: pointer; padding: 6px 0; }
+</style>
+</head>
+<body>
+
+<div id="home" class="screen on">
+  <h1>Sudoku Manager</h1>
+  <div style="height:28px"></div>
+  <button class="btn main" id="goMake">✨ Make a puzzle</button>
+  <button class="btn main" id="goSolve">🧩 Solve a puzzle</button>
+  <button class="btn main" id="goCheck">✅ Check a puzzle</button>
+</div>
+
+<div id="make" class="screen">
+  <button class="back" id="makeBack">← Back</button>
+  <h1>Make a puzzle</h1>
+  <p>Size:
+    <select id="makeSize">
+      <option value="9">9 × 9</option>
+      <option value="6">6 × 6</option>
+      <option value="4">4 × 4</option>
+    </select>
+  </p>
+  <p>How hard: <b id="levelName"></b><br>
+    <input type="range" id="levelRange" min="1" max="5" step="1" value="2">
+  </p>
+  <button class="btn main" id="makeBtn">Make it</button>
+  <div id="madeArea" style="display:none">
+    <p id="makeInfo"></p>
+    <div class="boardBox"><canvas id="makeCanvas"></canvas></div>
+    <div class="row">
+      <button class="btn" id="makeAnswerBtn">Show the answer</button>
+      <button class="btn" id="makeCheckBtn">✅ Check it</button>
+    </div>
+  </div>
+</div>
+
+<div id="check" class="screen">
+  <button class="back" id="checkBack">← Back</button>
+  <h1 id="checkTitle">Check a puzzle</h1>
+  <p>Take a picture of the <b>whole</b> board, as straight-on as you can. I'll show which numbers can't be right.</p>
+  <label class="btn main">📷 Take a picture<input type="file" accept="image/*" capture="environment" id="photoInput"></label>
+  <button class="btn" id="liveBtn" style="display:none">🎥 Live camera</button>
+  <label class="btn">🖼️ Choose a saved photo<input type="file" accept="image/*" id="pickInput"></label>
+  <p>Board uses:
+    <select id="modeSel">
+      <option value="auto">Figure it out</option>
+      <option value="numbers">Numbers</option>
+      <option value="colors">Colours (balls)</option>
+    </select>
+  </p>
+  <p>Board size:
+    <select id="sizeSel">
+      <option value="auto">Figure it out</option>
+      <option value="4">4 × 4</option>
+      <option value="6">6 × 6</option>
+      <option value="9">9 × 9</option>
+      <option value="16">16 × 16</option>
+    </select>
+  </p>
+  <p id="homeMsg" class="err"></p>
+  <details>
+    <summary>How does it decide what's wrong?</summary>
+    <p>First it reads every number. Two of the same number in a row, column or box clash. But a board can also be stuck without any clash, like a square where no number fits any more.</p>
+    <p>So it looks for the <b>fewest numbers to remove</b> so the rest of the board can still be finished. Those are marked red. Sometimes there's more than one way to fix it; "Another way" shows the others.</p>
+    <p>If the starting numbers are a different colour (like purple), tell it which colour, and it will prefer to keep those.</p>
+    <p>If it reads a number wrong, tap the square to fix it. It remembers, and gets better at your board's numbers.</p>
+  </details>
+  <p class="small" id="taughtInfo"></p>
+</div>
+
+<div id="live" class="screen">
+  <div id="liveWrap"><video id="video" playsinline muted autoplay></video><canvas id="liveOverlay"></canvas></div>
+  <p id="liveMsg">Point the camera at the whole board…</p>
+  <div class="row">
+    <button class="btn" id="liveBack">← Back</button>
+    <button class="btn" id="liveSnap" style="background:#5b3cc4;color:#fff">Check it</button>
+  </div>
+</div>
+
+<div id="corners" class="screen">
+  <p><b>Drag the 4 dots</b> onto the outside corners of the grid.</p>
+  <div id="cornerWrap"><canvas id="cornerCanvas"></canvas></div>
+  <div class="row">
+    <button class="btn" id="cornersBack">← Back</button>
+    <label class="btn">📷 Another<input type="file" accept="image/*" capture="environment" id="cornersRetake"></label>
+    <button class="btn" id="cornersOk" style="background:#5b3cc4;color:#fff">Use these corners</button>
+  </div>
+</div>
+
+<div id="result" class="screen">
+  <div id="retake" class="panel warnPanel" style="display:none">
+    <b>I'm not sure I read this photo well.</b> Try another, closer and straight on, without glare.
+    <label class="btn">📷 Take another picture<input type="file" accept="image/*" capture="environment" id="retakeInput"></label>
+  </div>
+  <div id="verdict"></div>
+  <div id="boardWrap"><canvas id="boardCanvas"></canvas></div>
+  <div class="legend" id="legend"></div>
+  <div class="row">
+    <button class="btn" id="altBtn">Another way</button>
+    <button class="btn" id="viewBtn">Show photo</button>
+  </div>
+  <div class="row">
+    <button class="btn" id="rotateBtn">↻ Turn</button>
+    <button class="btn" id="fixCornersBtn">Fix corners</button>
+    <button class="btn" id="newBtn">📷 New</button>
+  </div>
+  <p class="small">Tap any square to fix a number I read wrong, or to mark one you know is right.</p>
+  <div class="panel" id="sendPanel" style="display:none">
+    <div>Did I read some numbers wrong? Fix them by tapping, then share the photo with whoever looks after this app, to help it read better.</div>
+    <button class="btn" id="sendBtn">📤 Share to help improve it</button>
+    <div class="small" id="sendMsg"></div>
+  </div>
+  <div class="panel" id="colorPanel" style="display:none">
+    <div>Which numbers came with the puzzle?</div>
+    <div id="colorChips"></div>
+    <label><input type="checkbox" id="protectChk"> Remove as few of these as possible, even if more of the others have to go</label>
+    <label><input type="checkbox" id="answerChk"> Also check the other numbers against the puzzle's answer</label>
+  </div>
+</div>
+
+<div id="busy">Looking at the board…</div>
+
+<div id="picker">
+  <div id="pickerBox">
+    <div id="pickerTitle"></div>
+    <div id="pickerDigits"></div>
+    <div class="row">
+      <button class="btn" id="pickEmpty">Empty</button>
+      <button class="btn" id="pickPin">📌 This one is right</button>
+    </div>
+    <button class="btn" id="pickCancel">Cancel</button>
+  </div>
+</div>
+
+<script src="logic.js"></script>
+<script src="vision.js"></script>
+<script src="model.js"></script>
+<script src="digits.js"></script>
+<script src="colors.js"></script>
+<script src="pipeline.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

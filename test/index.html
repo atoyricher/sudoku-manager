@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test boards</title>
+<style>
+  html, body { margin: 0; background: #ddd; font-family: -apple-system, Helvetica, Arial, sans-serif; }
+  #wrap { display: flex; height: 100vh; }
+  #pic { flex: 1; display: flex; align-items: center; justify-content: center; background: #8a8580; }
+  #pic img { max-width: 96%; max-height: 96vh; box-shadow: 0 4px 20px rgba(0,0,0,.4); }
+  #side { width: 320px; padding: 16px; background: #fff; overflow: auto; font-size: 15px; line-height: 1.4; }
+  h1 { font-size: 20px; margin: 0 0 4px; color: #5b3cc4; }
+  h2 { font-size: 17px; margin: 14px 0 4px; }
+  button { font-size: 16px; padding: 8px 14px; margin: 4px 4px 4px 0; border-radius: 8px; border: 1px solid #aaa; background: #f6f4fb; }
+  .ans { background: #f4f1fb; border-radius: 8px; padding: 8px 10px; margin-top: 6px; }
+  ul { margin: 4px 0; padding-left: 20px; }
+  .small { color: #666; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="pic"><img id="img" alt="test board"></div>
+  <div id="side">
+    <h1>Test boards</h1>
+    <div class="small">Show a board, photograph the screen with the app, and compare. Arrow keys move between boards.</div>
+    <div><button id="prev">← Back</button><button id="next">Next →</button></div>
+    <h2 id="title"></h2>
+    <div id="count" class="small"></div>
+    <p id="expect"></p>
+    <button id="showBtn">Show the answer</button>
+    <div id="answer" style="display:none"></div>
+  </div>
+</div>
+<script src="../logic.js"></script>
+<script>
+(function () {
+  var L = window.SudokuLogic, boards = [], k = 0;
+  var colourNames = ['orange', 'dark blue', 'light blue', 'light green', 'dark green', 'purple', 'lilac', 'red', 'yellow'];
+  function name(b, i) {
+    var v = b.cells[i], r = Math.floor(i / b.n) + 1, c = i % b.n + 1;
+    var what = b.style === 'colors' ? 'the ' + colourNames[v - 1] + ' ball' : 'the ' + v + (b.original[i] ? ' (purple)' : ' (blue)');
+    return what + ' in row ' + r + ', column ' + c;
+  }
+  function verdict(b, rep) {
+    if (rep.solved) return 'Solved.';
+    if (rep.ok) return 'Nothing impossible.';
+    var h = 'Take off ' + rep.removalSize + ':<ul>';
+    rep.suggested.forEach(function (i) { h += '<li>' + name(b, i) + '</li>'; });
+    h += '</ul>';
+    if (rep.removalSets.length > 1) h += '<span class="small">(' + rep.removalSets.length + (rep.removalComplete ? '' : '+') + ' equally small ways; the app shows one, "Another way" shows the rest)</span>';
+    return h;
+  }
+  function show() {
+    var b = boards[k];
+    document.getElementById('img').src = b.file;
+    document.getElementById('title').innerHTML = b.title;
+    document.getElementById('count').innerHTML = 'Board ' + (k + 1) + ' of ' + boards.length;
+    document.getElementById('expect').innerHTML = b.expect;
+    var board = { n: b.n, br: b.br, bc: b.bc, cells: b.cells };
+    var html = '';
+    if (b.style === 'colors') {
+      html = '<div class="ans">' + verdict(b, L.analyze(board)) + '</div>';
+    } else {
+      html = '<h2>Keep purple ticked</h2><div class="ans">' + verdict(b, L.analyze(board, { original: b.original, protectOriginal: true })) + '</div>' +
+        '<h2>Keep purple not ticked</h2><div class="ans">' + verdict(b, L.analyze(board, { original: b.original })) + '</div>';
+    }
+    document.getElementById('answer').innerHTML = html;
+    document.getElementById('answer').style.display = 'none';
+    document.getElementById('showBtn').style.display = '';
+  }
+  function go(d) { k = (k + d + boards.length) % boards.length; show(); }
+  document.getElementById('prev').onclick = function () { go(-1); };
+  document.getElementById('next').onclick = function () { go(1); };
+  document.getElementById('showBtn').onclick = function () {
+    document.getElementById('answer').style.display = ''; this.style.display = 'none';
+  };
+  document.onkeydown = function (e) { if (e.keyCode === 37) go(-1); if (e.keyCode === 39) go(1); };
+  var x = new XMLHttpRequest();
+  x.open('GET', 'boards.json?' + Date.now());
+  x.onload = function () { boards = JSON.parse(x.responseText); show(); };
+  x.send();
+})();
+</script>
+</body>
+</html>
