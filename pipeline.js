@@ -67,25 +67,34 @@
       if (!corners) return { error: 'nogrid' };
       return colorResult(img, corners, fixedN || 9, opts);
     }
-    if (!corners) corners = V.findGrid(img);
+    var lined = null;
+    if (!corners) {
+      corners = V.findGrid(img);
+      // The outline can be fooled by things touching the board; the lines
+      // can't be. Keep whichever straightens into the clearer grid.
+      var gl = V.findGridLines(img);
+      if (gl && (!corners || (farApart(corners, gl.corners, gl.n) && gridScore(img, gl.corners) > gridScore(img, corners) * 1.1))) { corners = gl.corners; lined = gl; }
+    }
     if (!corners && mode === 'auto') {
       corners = C.findColorGrid(img, fixedN || 9);
       if (corners) return colorResult(img, corners, fixedN || 9, opts);
     }
     if (!corners) return { error: 'nogrid' };
     warped = V.warp(img, corners, WARP);
-    if (mode === 'auto' && looksLikeColorBoard(warped, reader, fixedN)) {
+    if (mode === 'auto' && looksLikeColorBoard(warped, reader, fixedN || (lined ? lined.n : 0), !lined)) {
       var cg = opts.corners ? corners : (C.findColorGrid(img, fixedN || 9) || corners);
       return colorResult(img, cg, fixedN || 9, opts);
     }
-    var board = readBoard(img, corners, warped, opts.size || 'auto');
+    var size = opts.size && opts.size !== 'auto' ? opts.size : (lined ? lined.n : 'auto');
+    var flat = !lined;
+    var board = readBoard(img, corners, warped, size, flat);
     warped = board.warped;
     classifyAll(board, reader);
     if (opts.autoTurn !== false) {
       var turns = guessTurns(board, reader);
       if (turns) {
         corners = turnCorners(corners, turns);
-        board = readBoard(img, corners, null, opts.size && opts.size !== 'auto' ? opts.size : board.n);
+        board = readBoard(img, corners, null, opts.size && opts.size !== 'auto' ? opts.size : board.n, flat);
         warped = board.warped;
         classifyAll(board, reader);
       }
@@ -96,16 +105,29 @@
 
   /* Read the board; 16x16 squares are small, so a 16x16 board is
    * straightened again at a larger size before its squares are read. */
-  function readBoard(img, corners, warped, size) {
+  function readBoard(img, corners, warped, size, flatten) {
     if (+size === 16) warped = null;
     if (!warped) warped = V.warp(img, corners, +size === 16 ? WARP16 : WARP);
-    var board = V.readBoard(warped, size);
+    var board = V.readBoard(warped, size, flatten);
     if (board.n === 16 && warped.width !== WARP16) {
       warped = V.warp(img, corners, WARP16);
-      board = V.readBoard(warped, 16);
+      board = V.readBoard(warped, 16, flatten);
     }
     board.warped = warped;
     return board;
+  }
+
+  /* Some corner more than a cell away from its partner. */
+  function farApart(a, b, n) {
+    var side = Math.sqrt(Math.pow(b[0][0] - b[2][0], 2) + Math.pow(b[0][1] - b[2][1], 2)) / Math.SQRT2, far = 0;
+    for (var k = 0; k < 4; k++) far = Math.max(far, Math.sqrt(Math.pow(a[k][0] - b[k][0], 2) + Math.pow(a[k][1] - b[k][1], 2)));
+    return far > side / n;
+  }
+
+  /* How clearly the corners straighten into some grid. */
+  function gridScore(img, corners) {
+    var w = V.warp(img, corners, WARP), sc = V.detectSize(V.profiles(w), WARP).scores;
+    return Math.max(sc[4], sc[6], sc[9], sc[16]);
   }
 
   function colorResult(img, corners, n, opts) {
@@ -115,12 +137,12 @@
 
   /* Strong colours in the cell middles, and hardly anything that reads as
    * a number. */
-  function looksLikeColorBoard(warped, reader, n) {
+  function looksLikeColorBoard(warped, reader, n, flatten) {
     if (C.looksColored(warped, n || 9) < 0.12) return false;
     // Count confident upright numbers at each quarter turn and keep the best
     // turn, so a sideways photo of numbers still counts as numbers; round
     // balls don't read as upright numbers at any turn.
-    var b = V.readBoard(warped, n || 'auto'), found = 0, perTurn = [0, 0, 0, 0];
+    var b = V.readBoard(warped, n || 'auto', flatten, flatten !== false), found = 0, perTurn = [0, 0, 0, 0];
     for (var i = 0; i < b.cells.length; i++) {
       var c = b.cells[i];
       if (c.empty) continue;
@@ -136,6 +158,8 @@
     // Number boards have a line between every pair of cells; colour boards
     // usually only have box lines. Weak cell lines alone settle it; middling
     // ones need the numbers to look unconvincing too.
+    // Plenty of confident upright numbers: a number board, even with faint lines.
+    if (sure >= Math.max(5, found * 0.6)) return false;
     var ds = V.detectSize(V.profiles(warped), warped.width);
     var lines = Math.max(ds.scores[4], ds.scores[6], ds.scores[9], ds.scores[16]);
     if (lines < 0.1) return true;
