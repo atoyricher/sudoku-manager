@@ -712,6 +712,9 @@
   var cc = $('cornerCanvas'), drag = -1, cScale = 1, cornerMsg = '';
   function startCorners(msg) {
     cornerMsg = msg;
+    // Found corners can lie outside the photo; bring the dots in so they can be dragged.
+    var cw = S.photoCanvas.width, ch = S.photoCanvas.height;
+    S.corners = S.corners.map(function (p) { return [Math.max(0, Math.min(cw, p[0])), Math.max(0, Math.min(ch, p[1]))]; });
     show('corners');
     $('corners').getElementsByTagName('p')[0].innerHTML = msg;
     later(drawCorners);
