@@ -67,13 +67,22 @@
       if (!corners) return { error: 'nogrid' };
       return colorResult(img, corners, fixedN || 9, opts);
     }
-    var lined = null;
+    var lined = null, numbered = null;
     if (!corners) {
       corners = V.findGrid(img);
       // The outline can be fooled by things touching the board; the lines
       // can't be. Keep whichever straightens into the clearer grid.
       var gl = V.findGridLines(img);
       if (gl && (!corners || (farApart(corners, gl.corners, gl.n) && gridScore(img, gl.corners) > gridScore(img, corners) * 1.1))) { corners = gl.corners; lined = gl; }
+      // The numbers place the grid too, when its lines are hidden. When the
+      // two disagree, keep the one that reads more numbers clearly.
+      var ng = V.findNumberGrid(img, function (f) { return looksLikeNumber(f, reader); });
+      if (ng && (!corners || farApart(corners, ng.corners, ng.n))) {
+        var bn = readBoard(img, ng.corners, null, ng.n, false, 'even');
+        if (!corners || sureNumbers(bn, reader) > sureNumbers(readBoard(img, corners, null, lined ? lined.n : 'auto', !lined), reader)) {
+          corners = ng.corners; lined = ng; numbered = bn;
+        }
+      }
     }
     if (!corners && mode === 'auto') {
       corners = C.findColorGrid(img, fixedN || 9);
@@ -86,15 +95,15 @@
       return colorResult(img, cg, fixedN || 9, opts);
     }
     var size = opts.size && opts.size !== 'auto' ? opts.size : (lined ? lined.n : 'auto');
-    var flat = !lined;
-    var board = readBoard(img, corners, warped, size, flat);
+    var flat = !lined, even = numbered ? 'even' : false;
+    var board = numbered || readBoard(img, corners, warped, size, flat);
     warped = board.warped;
     classifyAll(board, reader);
     if (opts.autoTurn !== false) {
       var turns = guessTurns(board, reader);
       if (turns) {
         corners = turnCorners(corners, turns);
-        board = readBoard(img, corners, null, opts.size && opts.size !== 'auto' ? opts.size : board.n, flat);
+        board = readBoard(img, corners, null, opts.size && opts.size !== 'auto' ? opts.size : board.n, flat, even);
         warped = board.warped;
         classifyAll(board, reader);
       }
@@ -105,16 +114,42 @@
 
   /* Read the board; 16x16 squares are small, so a 16x16 board is
    * straightened again at a larger size before its squares are read. */
-  function readBoard(img, corners, warped, size, flatten) {
+  function readBoard(img, corners, warped, size, flatten, lines) {
     if (+size === 16) warped = null;
     if (!warped) warped = V.warp(img, corners, +size === 16 ? WARP16 : WARP);
-    var board = V.readBoard(warped, size, flatten);
+    var board = V.readBoard(warped, size, flatten, lines);
     if (board.n === 16 && warped.width !== WARP16) {
       warped = V.warp(img, corners, WARP16);
-      board = V.readBoard(warped, 16, flatten);
+      board = V.readBoard(warped, 16, flatten, lines);
     }
     board.warped = warped;
     return board;
+  }
+
+  /* A confident number at some quarter turn (photos may be sideways). */
+  function looksLikeNumber(f, reader) {
+    for (var k = 0; k < 4; k++) {
+      var r = reader.classify(f, 16);
+      if (r.confidence > 0.9 && r.turned < 0.3) return true;
+      if (k === 0 && r.turned < 0.5) return false;
+      f = rotateFeature(f, V.FEAT);
+    }
+    return false;
+  }
+
+  /* How many squares of a board read as confident numbers, at its best turn. */
+  function sureNumbers(board, reader) {
+    var per = [0, 0, 0, 0];
+    board.cells.forEach(function (c) {
+      if (c.empty) return;
+      var f = c.feature;
+      for (var k = 0; k < 4; k++) {
+        var r = reader.classify(f, board.n);
+        if (r.confidence > 0.9 && r.turned < 0.3) per[k]++;
+        f = rotateFeature(f, V.FEAT);
+      }
+    });
+    return Math.max(per[0], per[1], per[2], per[3]);
   }
 
   /* Some corner more than a cell away from its partner. */

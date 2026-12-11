@@ -372,6 +372,157 @@
     return { corners: c.map(function (p) { return [(p[0] + 0.5) * sc, (p[1] + 0.5) * sc]; }), n: lat.n };
   }
 
+  /* ---------------------------------------------------- grid from numbers
+   * Boards whose lines are faint, broken or hidden (the after-school wall
+   * board: nine separate sheets, lines mostly under magnets) still show
+   * their numbers. Find marks the size of a number, keep the ones
+   * `accept(feature)` reads as numbers, find the spacing and tilt between
+   * them, give each a row and column, and fit the board's perspective to
+   * all of them. The outermost rows and columns give the corners, and
+   * their count the size, so this only answers when every edge row and
+   * column has a number in it.
+   * Returns { corners: [tl, tr, br, bl], n, found } or null. */
+  var NG_MIN = 12;        // fewest numbers to trust
+  function findNumberGrid(img, accept) {
+    var small = downscale(img, 1000), w = small.width, h = small.height, g = gray(small);
+    var m0 = Math.min(w, h), i, k;
+    var bin = adaptiveThreshold(g, w, h, Math.max(15, Math.round(m0 / 20)) | 1, 10);
+    var cc = components(bin, w, h), pts = [];
+    for (i = 0; i < cc.comps.length; i++) {
+      var p = cc.comps[i], bw = p.maxx - p.minx + 1, bh = p.maxy - p.miny + 1;
+      if (bh < m0 / 70 || bh > m0 / 6 || bw > bh * 1.2 || p.n < bw * bh * 0.08 || p.n > bw * bh * 0.75) continue;
+      var cx = (p.minx + p.maxx + 1) / 2, cy = (p.miny + p.maxy + 1) / 2, r = bh;
+      if (cx - r < 0 || cy - r < 0 || cx + r > w || cy + r > h) continue;
+      var cell = readCell(small, Math.round(cx - r), Math.round(cy - r), Math.round(cx + r), Math.round(cy + r));
+      if (cell.empty) continue;
+      // the reader's number must be this mark, not something beside it
+      var b = cell.box, bx = (b[0] + b[2]) / 2, by = (b[1] + b[3]) / 2;
+      if (Math.abs(bx - cx) > r * 0.25 || Math.abs(by - cy) > r * 0.25) continue;
+      if (!accept(cell.feature)) continue;
+      pts.push({ x: cx, y: cy, h: bh });
+    }
+    if (pts.length < NG_MIN) return null;
+    // numbers on one board are about the same size
+    var mh = median(pts.map(function (q) { return q.h; }));
+    pts = pts.filter(function (q) { return q.h > mh * 0.75 && q.h < mh * 1.33; });
+    if (pts.length < NG_MIN) return null;
+    // tilt and spacing from each number's nearest neighbour
+    var nn = [], s4 = 0, c4 = 0;
+    for (i = 0; i < pts.length; i++) {
+      var bd = Infinity, bv = null;
+      for (k = 0; k < pts.length; k++) {
+        if (k === i) continue;
+        var dx = pts[k].x - pts[i].x, dy = pts[k].y - pts[i].y, dd = dx * dx + dy * dy;
+        if (dd > mh * mh * 0.64 && dd < bd) { bd = dd; bv = [dx, dy]; }
+      }
+      if (!bv) continue;
+      nn.push(Math.sqrt(bd));
+      var a4 = 4 * Math.atan2(bv[1], bv[0]);
+      s4 += Math.sin(a4); c4 += Math.cos(a4);
+    }
+    var th = Math.atan2(s4, c4) / 4, ct = Math.cos(th), st = Math.sin(th);
+    var uv = pts.map(function (q) { return [q.x * ct + q.y * st, -q.x * st + q.y * ct]; });
+    function phase(vals, sp) {
+      var s = 0, c = 0;
+      vals.forEach(function (v) { s += Math.sin(2 * Math.PI * v / sp); c += Math.cos(2 * Math.PI * v / sp); });
+      return Math.atan2(s, c) / (2 * Math.PI) * sp;
+    }
+    function fits(sp) {
+      var ok = 0, pu = phase(uv.map(function (q) { return q[0]; }), sp), pv = phase(uv.map(function (q) { return q[1]; }), sp);
+      uv.forEach(function (q) {
+        var fu = (q[0] - pu) / sp, fv = (q[1] - pv) / sp;
+        if (Math.abs(fu - Math.round(fu)) < 0.2 && Math.abs(fv - Math.round(fv)) < 0.2) ok++;
+      });
+      return { ok: ok / uv.length, pu: pu, pv: pv, sp: sp };
+    }
+    // The nearest neighbour is usually the next square; on a sparse board it
+    // may be two or three squares away.
+    var md = median(nn), lat = null;
+    for (k = 1; k <= 3 && !lat; k++) {
+      if (md / k < mh * 1.2) break;
+      var f = fits(md / k);
+      if (f.ok >= 0.75) lat = f;
+    }
+    if (!lat) return null;
+    var grid = uv.map(function (q) { return [Math.round((q[0] - lat.pu) / lat.sp), Math.round((q[1] - lat.pv) / lat.sp)]; });
+    var img2 = pts.map(function (q) { return [q.x, q.y]; });
+    // Fit the perspective to every number, re-assign rows and columns
+    // through it, and drop numbers more than 0.3 of a square off.
+    var use = pts.map(function () { return true; }), H = null;
+    for (var pass = 0; pass < 4; pass++) {
+      var fr = [], to = [];
+      for (i = 0; i < pts.length; i++) if (use[i]) { fr.push(grid[i]); to.push(img2[i]); }
+      if (fr.length < NG_MIN) return null;
+      H = homographyLS(fr, to);
+      if (!H) return null;
+      var Hi = invert3(H);
+      for (i = 0; i < pts.length; i++) {
+        var gq = applyH(Hi, img2[i][0], img2[i][1]), ri = [Math.round(gq[0]), Math.round(gq[1])];
+        grid[i] = ri;
+        use[i] = Math.abs(gq[0] - ri[0]) < 0.3 && Math.abs(gq[1] - ri[1]) < 0.3;
+      }
+    }
+    // Rows and columns: the run of indices holding numbers, without strays
+    // past an empty row (a number on something beside the board).
+    function span(ax) {
+      var cnt = {}, keys;
+      for (i = 0; i < pts.length; i++) if (use[i]) cnt[grid[i][ax]] = (cnt[grid[i][ax]] || 0) + 1;
+      keys = Object.keys(cnt).map(Number).sort(function (a, b2) { return a - b2; });
+      var mid = keys[keys.length >> 1], lo = mid, hi = mid;
+      while (cnt[lo - 1] || (cnt[lo - 2] && cnt[lo - 2] > 1)) lo -= cnt[lo - 1] ? 1 : 2;
+      while (cnt[hi + 1] || (cnt[hi + 2] && cnt[hi + 2] > 1)) hi += cnt[hi + 1] ? 1 : 2;
+      return [lo, hi];
+    }
+    var su = span(0), sv = span(1), n = su[1] - su[0] + 1;
+    if (n !== sv[1] - sv[0] + 1 || [4, 6, 9, 16].indexOf(n) < 0) return null;
+    var found = 0;
+    for (i = 0; i < pts.length; i++) if (use[i] && grid[i][0] >= su[0] && grid[i][0] <= su[1] && grid[i][1] >= sv[0] && grid[i][1] <= sv[1]) found++;
+    if (found < Math.max(NG_MIN, n)) return null;
+    var c = [[su[0] - 0.5, sv[0] - 0.5], [su[1] + 0.5, sv[0] - 0.5], [su[1] + 0.5, sv[1] + 0.5], [su[0] - 0.5, sv[1] + 0.5]];
+    var sc = small.scale;
+    return { corners: c.map(function (q) { var p2 = applyH(H, q[0], q[1]); return [(p2[0] + 0.5) * sc, (p2[1] + 0.5) * sc]; }), n: n, found: found };
+  }
+
+  function applyH(H, u, v) {
+    var z = H[6] * u + H[7] * v + H[8];
+    return [(H[0] * u + H[1] * v + H[2]) / z, (H[3] * u + H[4] * v + H[5]) / z];
+  }
+
+  function invert3(m) {
+    var a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g2 = m[6], h2 = m[7], k = m[8];
+    var A = e * k - f * h2, B = -(d * k - f * g2), C = d * h2 - e * g2;
+    var det = a * A + b * B + c * C;
+    return [A / det, -(b * k - c * h2) / det, (b * f - c * e) / det,
+      B / det, (a * k - c * g2) / det, -(a * f - c * d) / det,
+      C / det, -(a * h2 - b * g2) / det, (a * e - b * d) / det];
+  }
+
+  /* Least-squares homography from many point pairs (normal equations). */
+  function homographyLS(from, to) {
+    var N = [], i, j, r;
+    for (i = 0; i < 8; i++) { N.push([]); for (j = 0; j < 9; j++) N[i].push(0); }
+    for (var p = 0; p < from.length; p++) {
+      var u = from[p][0], v = from[p][1], x = to[p][0], y = to[p][1];
+      var rows = [[u, v, 1, 0, 0, 0, -u * x, -v * x, x], [0, 0, 0, u, v, 1, -u * y, -v * y, y]];
+      for (r = 0; r < 2; r++) for (i = 0; i < 8; i++) for (j = 0; j < 9; j++) N[i][j] += rows[r][i] * rows[r][j];
+    }
+    for (var col = 0; col < 8; col++) {
+      var piv = col;
+      for (i = col + 1; i < 8; i++) if (Math.abs(N[i][col]) > Math.abs(N[piv][col])) piv = i;
+      var t = N[col]; N[col] = N[piv]; N[piv] = t;
+      if (Math.abs(N[col][col]) < 1e-12) return null;
+      for (i = 0; i < 8; i++) {
+        if (i === col) continue;
+        var f = N[i][col] / N[col][col];
+        for (j = col; j < 9; j++) N[i][j] -= f * N[col][j];
+      }
+    }
+    var H = [];
+    for (i = 0; i < 8; i++) H.push(N[i][8] / N[i][i]);
+    H.push(1);
+    return H;
+  }
+
   /* 3x3 homography mapping (u,v) in `from` to (x,y) in `to` (4 points each). */
   function homography(from, to) {
     var A = [], i;
@@ -527,6 +678,7 @@
   function linePositions(p, n, plain) {
     if (!plain) return linePositionsDP(p, n);
     var S = p.length, cell = S / n, pos = [];
+    if (plain === 'even') { for (var e = 0; e <= n; e++) pos.push(Math.round(e * cell)); return pos; }
     for (var i = 0; i <= n; i++) {
       var at = i * cell;
       var pk = peakNear(p, Math.min(S - 1, Math.max(0, at)), cell * 0.18);
@@ -1056,6 +1208,7 @@
     components: components,
     findGrid: findGrid,
     findGridLines: findGridLines,
+    findNumberGrid: findNumberGrid,
     homography: homography,
     warp: warp,
     profiles: profiles,
