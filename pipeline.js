@@ -54,10 +54,129 @@
     return c;
   }
 
-  /* img: {data,width,height};
-   * opts: { size: 'auto'|4|6|9, corners, autoTurn, mode: 'auto'|'numbers'|'colors', palette }
-   * -> { corners, warped, board } or { error } */
+  /* Board kinds (D45, D46): what the person says the board is.
+   *   magnets: numbers on magnet squares, 3x3 sheets that may sit out of line
+   *   paper:   a printed or drawn grid, printed or handwritten numbers
+   *   colors:  coloured balls
+   *   auto:    try them in that order, keep the first that fits well
+   * opts: { kind, size: 'auto'|4|6|9|16, corners, autoTurn, palette }
+   * (old callers' mode: 'numbers' = paper, 'colors', 'auto' = the old guess)
+   * -> { corners, warped, board, kind, fit } or { error } */
   function readPhoto(img, reader, opts) {
+    opts = opts || {};
+    var kind = opts.kind || (opts.mode === 'numbers' ? 'paper' : opts.mode === 'colors' ? 'colors' : null);
+    if (kind === 'auto') return readAuto(img, reader, opts);
+    var res;
+    if (kind === 'magnets') res = readMagnets(img, reader, opts);
+    else if (kind) res = readGuessing(img, reader, copy(opts, { mode: kind === 'colors' ? 'colors' : 'numbers' }));
+    else res = readGuessing(img, reader, opts);
+    if (!res.error) {
+      if (!res.kind) res.kind = res.mode === 'colors' ? 'colors' : (kind || 'paper');
+      res.fit = fitOf(res.board);
+    }
+    return res;
+  }
+
+  function copy(o, extra) {
+    var out = {}, k;
+    for (k in o) if (o.hasOwnProperty(k)) out[k] = o[k];
+    for (k in extra) if (extra.hasOwnProperty(k)) out[k] = extra[k];
+    return out;
+  }
+
+  function shapeOf(n) { return n === 4 ? [2, 2] : n === 6 ? [2, 3] : n === 16 ? [4, 4] : [3, 3]; }
+
+  /* Magnet boards: the grid from the magnet squares themselves, each sheet
+   * with its own small shift; else the usual number reading, never taken
+   * for a colour board. */
+  function readMagnets(img, reader, opts) {
+    var fixedN = opts.size && opts.size !== 'auto' ? +opts.size : 0;
+    if (!opts.corners) {
+      // the size from the squares themselves first, then each size in turn
+      // (separate sheets can blur where the board ends)
+      var sizes = fixedN ? [fixedN] : [9, 6, 4, 16];
+      if (!fixedN) {
+        var tn = V.findTileGrid(img, { tol: 0.35, minFit: 0.6 });
+        if (tn) sizes = [tn.n];
+      }
+      for (var k = 0; k < sizes.length; k++) {
+        var n = sizes[k], tg = V.findTileGrid(img, { n: n, boxes: shapeOf(n), tol: 0.35, minFit: 0.6 });
+        if (!tg) continue;
+        var board = readBoard(img, tg.corners, null, n, false, 'even', tg.offsets), corners = tg.corners;
+        classifyAll(board, reader);
+        if (opts.autoTurn !== false) {
+          var turns = guessTurns(board, reader);
+          if (turns) {
+            // the sheets' shifts were measured the other way up: read plainly
+            corners = turnCorners(corners, turns);
+            board = readBoard(img, corners, null, n, false, 'even');
+            classifyAll(board, reader);
+          }
+        }
+        return { corners: corners, warped: board.warped, board: board, kind: 'magnets', tiles: true };
+      }
+    }
+    var res = readGuessing(img, reader, copy(opts, { mode: 'numbers' }));
+    if (!res.error) res.kind = 'magnets';
+    return res;
+  }
+
+  /* How well a reading fits what it was read as: how many pieces read
+   * clearly, and how many clash. good: worth showing without asking. */
+  function fitOf(board) {
+    var n = board.n, cells = board.cells, filled = 0, sure = 0, i, j;
+    for (i = 0; i < cells.length; i++) {
+      if (cells[i].empty || !cells[i].digit) continue;
+      filled++;
+      if (cells[i].confidence >= (board.colorMode ? 0.5 : 0.8)) sure++;
+    }
+    var sh = [board.br || shapeOf(n)[0], board.bc || shapeOf(n)[1]], clashes = 0;
+    for (i = 0; i < cells.length; i++) {
+      var a = cells[i].digit; if (!a || cells[i].empty) continue;
+      var r1 = Math.floor(i / n), c1 = i % n;
+      for (j = i + 1; j < cells.length; j++) {
+        if (cells[j].digit !== a || cells[j].empty) continue;
+        var r2 = Math.floor(j / n), c2 = j % n;
+        if (r1 === r2 || c1 === c2 || (Math.floor(r1 / sh[0]) === Math.floor(r2 / sh[0]) && Math.floor(c1 / sh[1]) === Math.floor(c2 / sh[1]))) clashes++;
+      }
+    }
+    var ratio = filled ? sure / filled : 0;
+    return { filled: filled, sure: sure, clashes: clashes, score: ratio - clashes / Math.max(filled, 1),
+      good: filled >= Math.max(4, n * 0.3) && ratio >= 0.7 && clashes <= Math.max(2, filled * 0.15) };
+  }
+
+  /* Figure it out: likeliest kinds first, stop at the first good fit, else
+   * keep the best. Skips `except` ({kind, n}) when looking for another way
+   * to read a photo that didn't fit its settings. */
+  function readAuto(img, reader, opts) {
+    var tries = [];
+    ['magnets', 'paper', 'colors'].forEach(function (k) {
+      if (!opts.only || opts.only.indexOf(k) >= 0) tries.push(k);
+    });
+    var best = null;
+    for (var t = 0; t < tries.length; t++) {
+      var res;
+      if (tries[t] === 'colors') {
+        // Colour balls need the evidence for them (strong colours, few
+        // numbers): the old board-type check decides, not a fit score.
+        res = readGuessing(img, reader, copy(opts, { mode: 'auto' }));
+        if (res.error || res.mode !== 'colors') continue;
+        res.kind = 'colors'; res.fit = fitOf(res.board);
+      } else {
+        res = readPhoto(img, reader, copy(opts, { kind: tries[t], only: null }));
+        if (res.error) continue;
+        // no magnet squares found: that's the paper reading, tried next
+        if (tries[t] === 'magnets' && !res.tiles) continue;
+      }
+      if (opts.except && res.kind === opts.except.kind && res.board.n === opts.except.n) continue;
+      res.auto = true;
+      if (res.fit.good) return res;
+      if (!best || res.fit.score > best.fit.score) best = res;
+    }
+    return best || { error: 'nogrid' };
+  }
+
+  function readGuessing(img, reader, opts) {
     opts = opts || {};
     var mode = opts.mode || 'auto';
     var fixedN = opts.size && opts.size !== 'auto' ? +opts.size : 0;
@@ -114,13 +233,13 @@
 
   /* Read the board; 16x16 squares are small, so a 16x16 board is
    * straightened again at a larger size before its squares are read. */
-  function readBoard(img, corners, warped, size, flatten, lines) {
+  function readBoard(img, corners, warped, size, flatten, lines, offsets) {
     if (+size === 16) warped = null;
     if (!warped) warped = V.warp(img, corners, +size === 16 ? WARP16 : WARP);
-    var board = V.readBoard(warped, size, flatten, lines);
+    var board = V.readBoard(warped, size, flatten, lines, offsets);
     if (board.n === 16 && warped.width !== WARP16) {
       warped = V.warp(img, corners, WARP16);
-      board = V.readBoard(warped, 16, flatten, lines);
+      board = V.readBoard(warped, 16, flatten, lines, offsets);
     }
     board.warped = warped;
     return board;
@@ -201,7 +320,7 @@
     return lines < 0.3 && sure < Math.max(3, found * 0.5);
   }
 
-  var api = { readPhoto: readPhoto, classifyAll: classifyAll, turnCorners: turnCorners, guessTurns: guessTurns, WARP: WARP };
+  var api = { readPhoto: readPhoto, fitOf: fitOf, classifyAll: classifyAll, turnCorners: turnCorners, guessTurns: guessTurns, WARP: WARP };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.SudokuPipeline = api;
 })(this);

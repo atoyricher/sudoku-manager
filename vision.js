@@ -383,7 +383,12 @@
    * column has a number in it.
    * Returns { corners: [tl, tr, br, bl], n, found } or null. */
   var NG_MIN = 12;        // fewest numbers to trust
-  function findNumberGrid(img, accept) {
+  /* opts (all optional): n: the size it must be; tol: how far off a square
+   * a number may sit (0.2); minFit: share of numbers on the lattice (0.75);
+   * boxes: [br, bc] to let each box (a separate sheet on a magnet board) sit
+   * a little off the others; then .offsets gives each box's shift in
+   * squares, row by row of boxes. */
+  function findNumberGrid(img, accept, opts) {
     var small = downscale(img, 1000), w = small.width, h = small.height, g = gray(small);
     var m0 = Math.min(w, h), i, k;
     var bin = adaptiveThreshold(g, w, h, Math.max(15, Math.round(m0 / 20)) | 1, 10);
@@ -401,6 +406,40 @@
       if (!accept(cell.feature)) continue;
       pts.push({ x: cx, y: cy, h: bh });
     }
+    return gridFromPoints(pts, small, opts);
+  }
+
+  /* Magnet boards (D46): find the magnet squares themselves (solid squares
+   * a bit darker than the sheets, number and all) and place the grid from
+   * them, each 3x3 sheet allowed its own shift. */
+  function findTileGrid(img, opts) {
+    var small = downscale(img, 1000), w = small.width, h = small.height, g = gray(small);
+    var m0 = Math.min(w, h), pts = [], i;
+    var bin = adaptiveThreshold(g, w, h, Math.round(m0 / 5) | 1, 8);
+    var cc = components(bin, w, h);
+    // a magnet square is pale with a small dark number; black letters
+    // (a SUDOKU heading) are mostly dark
+    var hist = new Float64Array(256), x, y;
+    for (i = 0; i < g.length; i += 7) hist[g[i]]++;
+    var acc = 0, white = 255, tot = Math.ceil(g.length / 7);
+    for (x = 255; x >= 0; x--) { acc += hist[x]; if (acc >= tot * 0.05) { white = x; break; } }
+    for (i = 0; i < cc.comps.length; i++) {
+      var p = cc.comps[i], bw = p.maxx - p.minx + 1, bh = p.maxy - p.miny + 1;
+      if (bh < m0 / 25 || bh > m0 / 7 || bw > bh * 1.3 || bh > bw * 1.3 || p.n < bw * bh * 0.6) continue;
+      var dark = 0;
+      for (y = p.miny; y <= p.maxy; y++) for (x = p.minx; x <= p.maxx; x++) if (g[y * w + x] < white * 0.4) dark++;
+      if (dark > bw * bh * 0.21) continue;
+      pts.push({ x: (p.minx + p.maxx + 1) / 2, y: (p.miny + p.maxy + 1) / 2, h: bh });
+    }
+    var o2 = {};
+    for (var key in opts || {}) o2[key] = opts[key];
+    o2.spacing = 1.05;
+    return gridFromPoints(pts, small, o2);
+  }
+
+  function gridFromPoints(pts, small, opts) {
+    opts = opts || {};
+    var TOL = opts.tol || 0.2, MINFIT = opts.minFit || 0.75, RE = Math.max(0.3, TOL), i, k;
     if (pts.length < NG_MIN) return null;
     // numbers on one board are about the same size
     var mh = median(pts.map(function (q) { return q.h; }));
@@ -431,7 +470,7 @@
       var ok = 0, pu = phase(uv.map(function (q) { return q[0]; }), sp), pv = phase(uv.map(function (q) { return q[1]; }), sp);
       uv.forEach(function (q) {
         var fu = (q[0] - pu) / sp, fv = (q[1] - pv) / sp;
-        if (Math.abs(fu - Math.round(fu)) < 0.2 && Math.abs(fv - Math.round(fv)) < 0.2) ok++;
+        if (Math.abs(fu - Math.round(fu)) < TOL && Math.abs(fv - Math.round(fv)) < TOL) ok++;
       });
       return { ok: ok / uv.length, pu: pu, pv: pv, sp: sp };
     }
@@ -439,27 +478,73 @@
     // may be two or three squares away.
     var md = median(nn), lat = null;
     for (k = 1; k <= 3 && !lat; k++) {
-      if (md / k < mh * 1.2) break;
+      if (md / k < mh * (opts.spacing || 1.2)) break;
       var f = fits(md / k);
-      if (f.ok >= 0.75) lat = f;
+      if (f.ok >= MINFIT) lat = f;
     }
     if (!lat) return null;
-    var grid = uv.map(function (q) { return [Math.round((q[0] - lat.pu) / lat.sp), Math.round((q[1] - lat.pv) / lat.sp)]; });
+    // Across and down may differ (the camera's angle): each its own spacing.
+    function axisFit(ax) {
+      var vals = uv.map(function (q) { return q[ax]; }), best = null;
+      for (var f = 0.85; f <= 1.151; f += 0.01) {
+        var sp = lat.sp * f, ph = phase(vals, sp), ss = 0, cs = 0;
+        vals.forEach(function (v) { ss += Math.sin(2 * Math.PI * v / sp); cs += Math.cos(2 * Math.PI * v / sp); });
+        var ok = Math.sqrt(ss * ss + cs * cs);
+        if (!best || ok > best.ok) best = { ok: ok, sp: sp, ph: ph };
+      }
+      return best;
+    }
+    var au = axisFit(0), av = axisFit(1);
+    var grid = uv.map(function (q) { return [Math.round((q[0] - au.ph) / au.sp), Math.round((q[1] - av.ph) / av.sp)]; });
     var img2 = pts.map(function (q) { return [q.x, q.y]; });
     // Fit the perspective to every number, re-assign rows and columns
     // through it, and drop numbers more than 0.3 of a square off.
-    var use = pts.map(function () { return true; }), H = null;
-    for (var pass = 0; pass < 4; pass++) {
+    var use = pts.map(function () { return true; }), H = null, off = null, org = [0, 0];
+    var boxOf = function (q) {
+      if (!off) return -1;
+      var bu = Math.floor((q[0] - org[0]) / opts.boxes[1]), bv = Math.floor((q[1] - org[1]) / opts.boxes[0]);
+      return bu < 0 || bv < 0 || bu >= nb[0] || bv >= nb[1] ? -1 : bv * nb[0] + bu;
+    };
+    var nb = opts.n && opts.boxes ? [opts.n / opts.boxes[1], opts.n / opts.boxes[0]] : null;
+    var passes = nb ? 10 : 4;
+    for (var pass = 0; pass < passes; pass++) {
       var fr = [], to = [];
-      for (i = 0; i < pts.length; i++) if (use[i]) { fr.push(grid[i]); to.push(img2[i]); }
+      for (i = 0; i < pts.length; i++) if (use[i]) {
+        var bo = off ? off[boxOf(grid[i])] || [0, 0] : [0, 0];
+        fr.push([grid[i][0] + bo[0], grid[i][1] + bo[1]]); to.push(img2[i]);
+      }
       if (fr.length < NG_MIN) return null;
       H = homographyLS(fr, to);
       if (!H) return null;
-      var Hi = invert3(H);
+      var Hi = invert3(H), res = [];
       for (i = 0; i < pts.length; i++) {
-        var gq = applyH(Hi, img2[i][0], img2[i][1]), ri = [Math.round(gq[0]), Math.round(gq[1])];
+        var gq = applyH(Hi, img2[i][0], img2[i][1]), b0 = off ? off[boxOf(grid[i])] || [0, 0] : [0, 0];
+        var ri = [Math.round(gq[0] - b0[0]), Math.round(gq[1] - b0[1])];
         grid[i] = ri;
-        use[i] = Math.abs(gq[0] - ri[0]) < 0.3 && Math.abs(gq[1] - ri[1]) < 0.3;
+        res[i] = [gq[0] - ri[0], gq[1] - ri[1]];
+        use[i] = Math.abs(res[i][0] - b0[0]) < RE && Math.abs(res[i][1] - b0[1]) < RE;
+      }
+      // Separate sheets: each box's own shift, from the numbers in it.
+      if (nb && pass >= 3) {
+        var su0 = span(0), sv0 = span(1);
+        if (su0[1] - su0[0] + 1 !== opts.n || sv0[1] - sv0[0] + 1 !== opts.n) continue;
+        org = [su0[0], sv0[0]];
+        var per = [], nbox = nb[0] * nb[1];
+        if (!off) off = [];
+        for (k = 0; k < nbox; k++) per.push([[], []]);
+        for (i = 0; i < pts.length; i++) {
+          if (!use[i] && !off.length) continue;
+          var bx = Math.floor((grid[i][0] - org[0]) / opts.boxes[1]), by = Math.floor((grid[i][1] - org[1]) / opts.boxes[0]);
+          if (bx < 0 || by < 0 || bx >= nb[0] || by >= nb[1]) continue;
+          var bb = off[by * nb[0] + bx] || [0, 0];
+          if (Math.abs(res[i][0] - bb[0]) > 0.45 || Math.abs(res[i][1] - bb[1]) > 0.45) continue;
+          per[by * nb[0] + bx][0].push(res[i][0]); per[by * nb[0] + bx][1].push(res[i][1]);
+        }
+        var mu = [0, 0], cntb = 0;
+        for (k = 0; k < nbox; k++) if (per[k][0].length) { off[k] = [median(per[k][0]), median(per[k][1])]; mu[0] += off[k][0]; mu[1] += off[k][1]; cntb++; }
+        else off[k] = null;
+        // keep the shifts centred on the whole board, so H carries the average
+        for (k = 0; k < nbox; k++) off[k] = off[k] ? [off[k][0] - mu[0] / cntb, off[k][1] - mu[1] / cntb] : [0, 0];
       }
     }
     // Rows and columns: the run of indices holding numbers, without strays
@@ -475,12 +560,13 @@
     }
     var su = span(0), sv = span(1), n = su[1] - su[0] + 1;
     if (n !== sv[1] - sv[0] + 1 || [4, 6, 9, 16].indexOf(n) < 0) return null;
+    if (opts.n && n !== opts.n) return null;
     var found = 0;
     for (i = 0; i < pts.length; i++) if (use[i] && grid[i][0] >= su[0] && grid[i][0] <= su[1] && grid[i][1] >= sv[0] && grid[i][1] <= sv[1]) found++;
     if (found < Math.max(NG_MIN, n)) return null;
     var c = [[su[0] - 0.5, sv[0] - 0.5], [su[1] + 0.5, sv[0] - 0.5], [su[1] + 0.5, sv[1] + 0.5], [su[0] - 0.5, sv[1] + 0.5]];
     var sc = small.scale;
-    return { corners: c.map(function (q) { var p2 = applyH(H, q[0], q[1]); return [(p2[0] + 0.5) * sc, (p2[1] + 0.5) * sc]; }), n: n, found: found };
+    return { corners: c.map(function (q) { var p2 = applyH(H, q[0], q[1]); return [(p2[0] + 0.5) * sc, (p2[1] + 0.5) * sc]; }), n: n, found: found, offsets: off };
   }
 
   function applyH(H, u, v) {
@@ -1047,7 +1133,9 @@
     return { n: best.n, image: rectify(warped, best), scores: scores };
   }
 
-  function readBoard(warped, size, flatten, plainLines) {
+  /* offsets: optional shift of each box in squares ([dx, dy], boxes row by
+   * row), for magnet boards whose sheets sit out of line (findNumberGrid). */
+  function readBoard(warped, size, flatten, plainLines, offsets) {
     var forced = size && size !== 'auto' ? +size : 0;
     var S = warped.width;
     var prof = profiles(warped);
@@ -1069,12 +1157,15 @@
     }
     // cell lines from thin strokes only, so magnet bodies don't count as lines
     var lp = plainLines ? prof : profiles(warped, true);
-    var ys = linePositions(lp.rows, info.n, plainLines), xs = linePositions(lp.cols, info.n, plainLines);
-    var cells = [];
+    var ys = linePositions(lp.rows, info.n, offsets ? 'even' : plainLines), xs = linePositions(lp.cols, info.n, offsets ? 'even' : plainLines);
+    var cells = [], q = S / info.n;
     for (var r = 0; r < info.n; r++) {
       for (var c = 0; c < info.n; c++) {
-        var cell = readCell(warped, xs[c], ys[r], xs[c + 1], ys[r + 1]);
-        cell.rect = [xs[c], ys[r], xs[c + 1], ys[r + 1]];
+        var o = offsets ? offsets[Math.floor(r / info.br) * (info.n / info.bc) + Math.floor(c / info.bc)] || [0, 0] : [0, 0];
+        var dx = Math.round(o[0] * q), dy = Math.round(o[1] * q);
+        var x0 = Math.max(0, xs[c] + dx), y0 = Math.max(0, ys[r] + dy), x1 = Math.min(S, xs[c + 1] + dx), y1 = Math.min(S, ys[r + 1] + dy);
+        var cell = readCell(warped, x0, y0, x1, y1);
+        cell.rect = [x0, y0, x1, y1];
         cells.push(cell);
       }
     }
@@ -1209,6 +1300,7 @@
     findGrid: findGrid,
     findGridLines: findGridLines,
     findNumberGrid: findNumberGrid,
+    findTileGrid: findTileGrid,
     homography: homography,
     warp: warp,
     profiles: profiles,

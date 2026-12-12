@@ -65,16 +65,46 @@
       reader.forget(); store.set('taught', ''); $('taughtInfo').innerHTML = 'Forgotten.';
     }
   });
-  var saved = store.get('size');
-  if (saved) $('sizeSel').value = saved;
-  $('sizeSel').onchange = function () { store.set('size', this.value); };
-  if (store.get('mode')) $('modeSel').value = store.get('mode');
-  $('modeSel').onchange = function () { store.set('mode', this.value); };
+  // ------------------------------------------------------------ board settings (D45)
+  // What the board is: the person says, the app doesn't guess unless asked.
+  // New devices start on the after-school board: 9x9 magnet squares.
+  var KIND_NAMES = { magnets: 'Magnet squares', paper: 'Paper grid', colors: 'Colour balls', auto: 'Figure it out' };
+  var KIND_SHORT = { magnets: 'magnet board', paper: 'paper grid', colors: 'colour-ball board' };
+  S.kind = KIND_NAMES[store.get('boardKind')] ? store.get('boardKind') : 'magnets';
+  S.size = /^(4|6|9|16|auto)$/.test(store.get('boardSize') || '') ? store.get('boardSize') : '9';
+
+  /* Mark the chosen button in a [data-set] group. */
+  function chipSet(name, value) {
+    var group = document.querySelector('[data-set="' + name + '"]');
+    if (!group) return;
+    var bs = group.getElementsByTagName('button');
+    for (var i = 0; i < bs.length; i++) bs[i].className = bs[i].className.replace(/ ?sel/g, '') + (bs[i].getAttribute('data-v') === String(value) ? ' sel' : '');
+  }
+  function chipWire(name, cb) {
+    var group = document.querySelector('[data-set="' + name + '"]');
+    group.onclick = function (e) {
+      var t = e.target;
+      while (t && t !== group && !t.getAttribute('data-v')) t = t.parentNode;
+      if (!t || t === group) return;
+      chipSet(name, t.getAttribute('data-v'));
+      cb(t.getAttribute('data-v'));
+    };
+  }
+  function saveBoard(kind, size) {
+    S.kind = kind; S.size = String(size);
+    store.set('boardKind', S.kind); store.set('boardSize', S.size);
+    chipSet('kind', S.kind); chipSet('size', S.size);
+  }
+  chipSet('kind', S.kind); chipSet('size', S.size);
+  chipWire('kind', function (v) { saveBoard(v, S.size); });
+  chipWire('size', function (v) { saveBoard(S.kind, v); });
+
+  function boardName(kind, n) { return n + ' × ' + n + ' · ' + KIND_NAMES[kind]; }
 
   function readOpts(extra) {
-    var n = $('sizeSel').value === 'auto' ? 9 : +$('sizeSel').value, pal = null;
+    var size = extra && extra.size || S.size, n = size === 'auto' ? 9 : +size, pal = null;
     try { pal = JSON.parse(store.get('palette' + n) || 'null'); } catch (e) { pal = null; }
-    var o = { size: $('sizeSel').value, mode: $('modeSel').value, palette: pal };
+    var o = { size: S.size, kind: S.kind, palette: pal };
     for (var k in extra) if (extra.hasOwnProperty(k)) o[k] = extra[k];
     return o;
   }
@@ -162,10 +192,12 @@
     return { data: d.data, width: c.width, height: c.height };
   }
 
-  function usePhoto(canvas, corners) {
+  function usePhoto(canvas, corners, as) {
     S.photoCanvas = canvas;
     S.photo = canvasImage(canvas);
-    var res = P.readPhoto(S.photo, reader, readOpts({ corners: corners || null, autoTurn: !corners }));
+    var o = { corners: corners || null, autoTurn: !corners };
+    if (as) { o.kind = as.kind; o.size = as.size; }
+    var res = P.readPhoto(S.photo, reader, readOpts(o));
     busy(false);
     S.found = !res.error;
     if (res.error) {
@@ -175,12 +207,34 @@
       startCorners('I couldn\'t find the grid. Take another picture of the <b>whole</b> board, or <b>drag the 4 dots</b> onto its outside corners.');
       return;
     }
-    S.corners = res.corners;
-    S.warped = res.warped;
     S.shot = null;
     S.sent = false;
-    setBoard(res.board);
+    useResult(res);
+    // Doesn't fit what the board is said to be: say so and ask, rather than
+    // guess (D45). Another way to read it is offered, never switched to.
+    S.poor = !res.auto && !res.fit.good;
+    S.alt = null;
+    if (S.poor) {
+      var alt = P.readPhoto(S.photo, reader, readOpts({ kind: 'auto', size: 'auto', corners: corners || null, autoTurn: !corners,
+        except: { kind: res.kind, n: res.board.n } }));
+      if (!alt.error && alt.fit.good) S.alt = alt;
+    }
+    $('refitPanel').style.display = 'none';
+    render();
     show('result');
+  }
+
+  function useResult(res) {
+    S.corners = res.corners;
+    S.warped = res.warped;
+    S.read = { kind: res.kind, n: res.board.n, fit: res.fit, auto: !!res.auto };
+    setBoard(res.board);
+  }
+
+  /* Read the same photo again as another kind or size. */
+  function rereadAs(kind, size) {
+    busy(true, 'Looking at the board…');
+    later(function () { usePhoto(S.photoCanvas, null, { kind: kind, size: String(size) }); });
   }
 
   function setBoard(board) {
@@ -221,9 +275,16 @@
     return dp >= di ? c.papers[g] : c.colors[g];
   }
   function sat(rgb) { var mx = Math.max(rgb[0], rgb[1], rgb[2]), mn = Math.min(rgb[0], rgb[1], rgb[2]); return mx ? (mx - mn) / mx : 0; }
+  function hueKey() { return S.read && S.read.kind === 'paper' ? 'startHuePaper' : 'startHue'; }
   function guessStartGroup() {
-    var pref = store.get('startHue');
+    var pref = store.get(hueKey());
     if (pref === 'none') return -1;
+    // Paper grids: the printed numbers came with the puzzle, so the blacker
+    // ink (plainer and darker than a pen or pencil) is the starting group.
+    if (!pref && S.read && S.read.kind === 'paper') {
+      var ink = function (g) { var c = S.colors.colors[g]; return sat(c) * 255 + (c[0] * 77 + c[1] * 150 + c[2] * 29) / 256; };
+      return ink(0) <= ink(1) ? 0 : 1;
+    }
     var target = pref ? +pref : 285; // purple
     var h0 = hue(telltale(0)), h1 = hue(telltale(1));
     return hueDist(h0, target) <= hueDist(h1, target) ? 0 : 1;
@@ -292,7 +353,35 @@
     return res.count ? { cells: res.solution, many: res.count > 1 } : null;
   }
 
+  /* The "Read as" bar, and the panels for a reading that doesn't fit. */
+  function renderReadAs() {
+    var rd = S.read;
+    if (!rd) return;
+    var name = boardName(rd.kind, rd.n);
+    $('readAsTxt').innerHTML = rd.auto ? 'I think this is a <b>' + rd.n + ' × ' + rd.n + ' ' + KIND_SHORT[rd.kind] + '</b>.' : 'Read as <b>' + name + '</b>';
+    $('readAsChange').innerHTML = rd.auto ? 'Not right? Change' : 'Change';
+    $('readAsKeep').style.display = rd.auto ? '' : 'none';
+    $('readAs').style.display = S.poor ? 'none' : '';
+    $('poorPanel').style.display = S.poor ? '' : 'none';
+    $('poorPhoto').style.display = S.poor ? '' : 'none';
+    $('resultMain').style.display = S.poor ? 'none' : '';
+    if (S.poor) {
+      $('refitPanel').style.display = '';
+      $('refitTitle').innerHTML = S.alt ? 'Or tell me what it is:' : 'Tell me what it is:';
+      chipSet('kind2', rd.kind); chipSet('size2', rd.n);
+      refit.kind = rd.kind; refit.size = String(rd.n);
+      $('poorWhy').innerHTML = 'This doesn\'t look like a ' + rd.n + ' × ' + rd.n + ' ' + KIND_SHORT[rd.kind] + '.';
+      var f = rd.fit;
+      $('poorMore').innerHTML = (f.filled < Math.max(4, rd.n * 0.3) ? 'I could only find ' + f.filled + ' piece' + (f.filled === 1 ? '' : 's') + '.' :
+        f.sure < f.filled * 0.7 ? 'I could only read ' + f.sure + ' of the ' + f.filled + ' pieces clearly.' :
+        'Too many pieces clash for this to be read right.') + ' Is the board set up right?';
+      $('altPanel').style.display = S.alt ? '' : 'none';
+      if (S.alt) $('altName').innerHTML = boardName(S.alt.kind, S.alt.board.n);
+    }
+  }
+
   function render() {
+    renderReadAs();
     var r = S.report, rem = currentRemoval(), v = $('verdict'), html = '';
     var wrong = r.wrongVsAnswer || [];
     S.solution = S.goal === 'solve' ? findSolution() : null;
@@ -372,7 +461,7 @@
     return {
       id: S.shot, kind: kind, time: new Date().toISOString(),
       device: navigator.userAgent, screen: (window.screen ? screen.width + 'x' + screen.height : ''),
-      settings: { mode: $('modeSel').value, size: $('sizeSel').value, protect: S.protect, checkAnswer: S.checkAnswer },
+      settings: { kind: S.kind, size: S.size, readAs: S.read ? S.read.kind : null, fit: S.read ? S.read.fit : null, protect: S.protect, checkAnswer: S.checkAnswer },
       board: { n: b.n, br: b.br, bc: b.bc, colorMode: !!b.colorMode, corners: S.corners,
         read: b.cells.map(function (c) { return c.digit || 0; }),
         confidence: b.cells.map(function (c) { return c.empty ? 1 : Math.round((c.confidence || 0) * 100) / 100; }) },
@@ -634,7 +723,7 @@
     while (t && t !== this && !t.getAttribute('data-g')) t = t.parentNode;
     if (!t || t === this) return;
     S.startGroup = +t.getAttribute('data-g');
-    store.set('startHue', S.startGroup >= 0 ? String(Math.round(hue(telltale(S.startGroup)))) : 'none');
+    store.set(hueKey(), S.startGroup >= 0 ? String(Math.round(hue(telltale(S.startGroup)))) : 'none');
     analyze();
   };
   $('answerChk').onchange = function () { S.checkAnswer = this.checked; analyze(); };
@@ -652,12 +741,39 @@
     busy(true, 'Turning…');
     later(function () {
       var corners = P.turnCorners(S.corners, 1);
-      var res = P.readPhoto(S.photo, reader, readOpts({ size: S.board.n, corners: corners, autoTurn: false, mode: S.board.colorMode ? 'colors' : 'numbers' }));
+      var res = P.readPhoto(S.photo, reader, readOpts({ size: String(S.board.n), corners: corners, autoTurn: false, kind: S.board.colorMode ? 'colors' : 'paper' }));
       busy(false);
-      S.corners = res.corners; S.warped = res.warped; S.shot = null; setBoard(res.board);
+      var kind = S.read.kind; S.shot = null; useResult(res); S.read.kind = kind; render();
     });
   };
   $('fixCornersBtn').onclick = function () { startCorners('<b>Drag the 4 dots</b> onto the outside corners of the grid.'); };
+
+  // ------------------------------------------------------------ read as (D45)
+  $('readAsChange').onclick = function () {
+    var p = $('refitPanel'), open = p.style.display === 'none';
+    p.style.display = open ? '' : 'none';
+    $('refitTitle').innerHTML = 'What is it?';
+    chipSet('kind2', S.read.kind); chipSet('size2', S.read.n);
+  };
+  $('readAsKeep').onclick = function () { saveBoard(S.read.kind, S.read.n); S.read.auto = false; render(); };
+  var refit = { kind: 'magnets', size: '9' };
+  chipWire('kind2', function (v) { refit.kind = v; });
+  chipWire('size2', function (v) { refit.size = v; });
+  $('refitGo').onclick = function () {
+    // they've said what the board is: remember it for next time too
+    saveBoard(refit.kind, refit.size);
+    rereadAs(refit.kind, refit.size);
+  };
+  $('altUse').onclick = function () {
+    var alt = S.alt;
+    S.poor = false; S.alt = null; S.shot = null;
+    useResult(alt);
+    S.read.auto = false;
+    render();
+  };
+  $('poorShow').onclick = function () { S.poor = false; render(); };
+  $('poorCorners').onclick = function () { $('fixCornersBtn').onclick(); };
+  $('poorRetake').onchange = function () { onFile(this); };
 
   // ------------------------------------------------------------ fixing a cell
   var pickCell = -1;
