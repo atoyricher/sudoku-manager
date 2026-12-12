@@ -844,6 +844,9 @@
 
   window.addEventListener('resize', function () { if (S.report && $('result').className.indexOf('on') >= 0) render(); });
 
+  // Shared with play.js (D41).
+  window.SudokuApp = { show: show, store: store, sym: sym, LEVEL_NAMES: LEVEL_NAMES, made: function () { return made; } };
+
   // Work offline once loaded (needs https; ignored elsewhere).
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(function () {});
