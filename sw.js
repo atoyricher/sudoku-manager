@@ -1,5 +1,5 @@
 // Keep the app working offline: cache the app files, use the network when it's there.
-var CACHE = 'sudoku-v10';
+var CACHE = 'sudoku-v11';
 var FILES = ['./', 'index.html', 'app.js', 'play.js', 'logic.js', 'vision.js', 'model.js', 'digits.js', 'pipeline.js', 'colors.js', 'manifest.json', 'icon-180.png'];
 self.addEventListener('install', function (e) {
   e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(FILES); }));
