@@ -928,8 +928,14 @@
     for (i = 0; i < cc.comps.length; i++) {
       p = cc.comps[i];
       if (p === main || p.n < main.n * 0.04) continue;
-      if (p.minx >= main.minx - padX && p.maxx <= main.maxx + padX &&
-          p.miny >= main.miny - padY && p.maxy <= main.maxy + padY) {
+      var inside = p.minx >= main.minx - padX && p.maxx <= main.maxx + padX &&
+          p.miny >= main.miny - padY && p.maxy <= main.maxy + padY;
+      // A stroke cut off by glare: straight under (or over) the number and
+      // starting close to it, it may reach twice as far.
+      var tail = p.minx >= main.minx && p.maxx <= main.maxx &&
+          ((p.miny <= main.maxy + padY && p.miny > main.maxy && p.maxy <= main.maxy + 2 * padY) ||
+           (p.maxy >= main.miny - padY && p.maxy < main.miny && p.miny >= main.miny - 2 * padY));
+      if (inside || tail) {
         keep[p.id] = true;
         mx0 = Math.min(mx0, p.minx); my0 = Math.min(my0, p.miny);
         mx1 = Math.max(mx1, p.maxx); my1 = Math.max(my1, p.maxy);
