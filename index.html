@@ -63,6 +63,14 @@
   .boardBox canvas { display: block; }
   .warnPanel { background: #fff3cd; color: #7a5a00; margin: 0 0 12px; }
   input[type=range] { width: 100%; margin: 10px 0; }
+  #playMsg { border-radius: 12px; padding: 0 14px; font-size: 18px; font-weight: bold; line-height: 1.35; }
+  #playMsg.good { background: #dff5e3; color: #17652a; padding: 12px 14px; margin-bottom: 10px; }
+  #playMsg.bad { background: #fde2e2; color: #a01818; padding: 12px 14px; margin-bottom: 10px; }
+  #playCanvas { touch-action: manipulation; }
+  #playPad { display: -webkit-box; display: -webkit-flex; display: flex; margin: 10px -3px 0; }
+  #playPad button { -webkit-box-flex: 1; -webkit-flex: 1; flex: 1; margin: 0 3px; padding: 12px 0; min-width: 0; border: 0; border-radius: 10px; background: #fff; color: #5b3cc4; font-size: 24px; font-weight: bold; box-shadow: 0 2px 6px rgba(0,0,0,.12); font-family: inherit; }
+  #playPad button.done { color: #bbb; }
+  #playNotes.on { background: #efe9ff; }
   summary { font-weight: bold; color: #5b3cc4; cursor: pointer; padding: 6px 0; }
 </style>
 </head>
@@ -74,6 +82,7 @@
   <button class="btn main" id="goMake">✨ Make a puzzle</button>
   <button class="btn main" id="goSolve">🧩 Solve a puzzle</button>
   <button class="btn main" id="goCheck">✅ Check a puzzle</button>
+  <button class="btn main" id="goPlay">▶️ Play a puzzle</button>
 </div>
 
 <div id="make" class="screen">
@@ -96,7 +105,54 @@
     <div class="row">
       <button class="btn" id="makeAnswerBtn">Show the answer</button>
       <button class="btn" id="makeCheckBtn">✅ Check it</button>
+      <button class="btn" id="makePlayBtn">▶️ Play it</button>
     </div>
+  </div>
+</div>
+
+<div id="play" class="screen">
+  <button class="back" id="playBack">← Back</button>
+  <div id="playSetup">
+    <h1>Play a puzzle</h1>
+    <button class="btn main" id="playResume" style="display:none"></button>
+    <p>Size:
+      <select id="playSize">
+        <option value="9">9 × 9</option>
+        <option value="6">6 × 6</option>
+        <option value="4">4 × 4</option>
+      </select>
+    </p>
+    <p>How hard: <b id="playLevelName"></b><br>
+      <input type="range" id="playLevel" min="1" max="5" step="1" value="2">
+    </p>
+    <p>Help:
+      <select class="playHelp">
+        <option value="own">On my own</option>
+        <option value="help">With help</option>
+      </select>
+    </p>
+    <button class="btn main" id="playNew">New puzzle</button>
+  </div>
+  <div id="playGame" style="display:none">
+    <p id="playInfo" class="small" style="margin:4px 2px 8px"></p>
+    <div id="playMsg"></div>
+    <div class="boardBox"><canvas id="playCanvas"></canvas></div>
+    <div id="playPad"></div>
+    <div class="row">
+      <button class="btn" id="playNotes">✏️ Notes: off</button>
+      <button class="btn" id="playErase">⌫ Erase</button>
+    </div>
+    <div class="row" id="playHelpRow">
+      <button class="btn" id="playHint">💡 Hint</button>
+      <button class="btn" id="playCheck">Check my answers</button>
+    </div>
+    <p>Help:
+      <select class="playHelp">
+        <option value="own">On my own</option>
+        <option value="help">With help</option>
+      </select>
+    </p>
+    <button class="btn" id="playOther">New puzzle</button>
   </div>
 </div>
 
@@ -205,5 +261,6 @@
 <script src="colors.js"></script>
 <script src="pipeline.js"></script>
 <script src="app.js"></script>
+<script src="play.js"></script>
 </body>
 </html>

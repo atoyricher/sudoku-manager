@@ -481,8 +481,46 @@
     return p;
   }
 
+  /* A hint for Play (D43): {cell, value} for one square that isn't right
+   * yet. Numbers that don't match the answer are ignored, so the hint can be
+   * worked out from the right ones: an empty square with one option left,
+   * then a number with one place left in a row, column or box, then any
+   * empty square, then a wrong one. null when the board is already right. */
+  function hint(g, cells, solution) {
+    var n = g.n, N = n * n, full = (1 << n) - 1, i, k, u, v;
+    var right = [], open = [], wrong = [];
+    for (i = 0; i < N; i++) {
+      right.push(cells[i] === solution[i] ? cells[i] : 0);
+      if (!cells[i]) open.push(i); else if (cells[i] !== solution[i]) wrong.push(i);
+    }
+    if (!open.length && !wrong.length) return null;
+    function cand(i) {
+      var m = full, p = g.peers[i];
+      for (var k = 0; k < p.length; k++) if (right[p[k]]) m &= ~(1 << (right[p[k]] - 1));
+      return m;
+    }
+    for (k = 0; k < open.length; k++) {
+      var m = cand(open[k]);
+      if (m && !(m & (m - 1))) return { cell: open[k], value: solution[open[k]] };
+    }
+    for (u = 0; u < g.units.length; u++) {
+      var unit = g.units[u];
+      for (v = 1; v <= n; v++) {
+        var where = -1, count = 0, placed = false;
+        for (k = 0; k < unit.length; k++) {
+          if (right[unit[k]] === v) { placed = true; break; }
+          if (!cells[unit[k]] && (cand(unit[k]) & (1 << (v - 1)))) { where = unit[k]; count++; }
+        }
+        if (!placed && count === 1 && solution[where] === v) return { cell: where, value: v };
+      }
+    }
+    i = open.length ? open[0] : wrong[0];
+    return { cell: i, value: solution[i] };
+  }
+
   var api = {
     LEVELS: LEVELS,
+    hint: hint,
     generate: generate,
     solvableBySingles: solvableBySingles,
     BOX_SHAPES: BOX_SHAPES,
