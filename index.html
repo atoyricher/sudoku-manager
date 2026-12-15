@@ -34,6 +34,17 @@
   #boardWrap { position: relative; background: #fff; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
   #boardCanvas { display: block; width: 100%; height: auto; touch-action: manipulation; }
   .legend { font-size: 14px; color: #444; margin: 10px 2px; line-height: 1.8; }
+  .ring { display: inline-block; width: 16px; height: 16px; border-radius: 50%; border: 3px solid #e01010; vertical-align: -4px; margin-right: 6px; box-sizing: border-box; }
+  .q { color: #6b7280; font-weight: bold; margin-right: 4px; }
+  .spin { display: inline-block; width: 16px; height: 16px; border: 3px solid #e0c060; border-top-color: #7a5a00; border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #pickKind { margin: 8px 0 4px; }
+  #replayList { display: flex; flex-wrap: wrap; margin: 0 -4px; }
+  #replayList button { width: calc(50% - 8px); margin: 4px; padding: 6px; border-radius: 10px; border: 2px solid #ddd; background: #fff; font-size: 12px; font-family: inherit; text-align: center; }
+  #replayList img { display: block; width: 100%; height: 130px; object-fit: cover; border-radius: 6px; background: #eee; margin-bottom: 4px; }
+  #replayList span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (min-width: 600px) { #replayList button { width: calc(33.33% - 8px); } }
+  #replayPanel { background: #eef4ff; font-size: 15px; }
   .sw { display: inline-block; width: 16px; height: 16px; border-radius: 4px; vertical-align: -3px; margin-right: 4px; border: 2px solid transparent; }
   .panel { background: #fff; border-radius: 12px; padding: 12px 14px; margin-top: 12px; box-shadow: 0 1px 4px rgba(0,0,0,.08); font-size: 16px; }
   .panel label { display: block; margin: 8px 0; }
@@ -192,15 +203,23 @@
   <label class="btn main">📷 Take a picture<input type="file" accept="image/*" capture="environment" id="photoInput"></label>
   <button class="btn" id="liveBtn" style="display:none">🎥 Live camera</button>
   <label class="btn">🖼️ Choose a saved photo<input type="file" accept="image/*" id="pickInput"></label>
+  <button class="btn" id="replayBtn" style="display:none">🧪 Replay a test photo</button>
   <p id="homeMsg" class="err"></p>
   <details>
     <summary>How does it decide what's wrong?</summary>
     <p>First it reads every number. Two of the same number in a row, column or box clash. But a board can also be stuck without any clash, like a square where no number fits any more.</p>
-    <p>So it looks for the <b>fewest numbers to remove</b> so the rest of the board can still be finished. Those are marked red. Sometimes there's more than one way to fix it; "Another way" shows the others.</p>
-    <p>If the starting numbers are a different colour (like purple), tell it which colour, and it will prefer to keep those.</p>
-    <p>If it reads a number wrong, tap the square to fix it. It remembers, and gets better at your board's numbers.</p>
+    <p>When the starting numbers are a different colour (like purple), it works out the puzzle's answer from them and rings every other number that doesn't match. Starting numbers are never marked.</p>
+    <p>Otherwise it looks for the <b>fewest numbers to remove</b> so the rest of the board can still be finished.</p>
+    <p>Squares it isn't sure it read right get a <b>?</b>. Tap one to fix it, or to say it's right. It remembers, and gets better at your board's numbers.</p>
   </details>
   <p class="small" id="taughtInfo"></p>
+</div>
+
+<div id="replay" class="screen">
+  <button class="back" id="replayBack">← Back</button>
+  <h2>Replay a test photo</h2>
+  <p class="small">Saved photos on this Mac, run again as if just taken. Photos with a ✓ have their real board written down, so you'll see what was read wrong.</p>
+  <div id="replayList"></div>
 </div>
 
 <div id="live" class="screen">
@@ -253,6 +272,7 @@
       <button class="btn" id="poorShow">Show anyway</button>
     </div>
   </div>
+  <div class="panel" id="replayPanel" style="display:none"></div>
   <div id="resultMain">
   <div id="retake" class="panel warnPanel" style="display:none">
     <b>I'm not sure I read this photo well.</b> Try another, closer and straight on, without glare.
@@ -270,7 +290,7 @@
     <button class="btn" id="fixCornersBtn">Fix corners</button>
     <button class="btn" id="newBtn">📷 New</button>
   </div>
-  <p class="small">Tap any square to fix a number I read wrong, or to mark one you know is right.</p>
+  <p class="small">Tap any square to fix what I read.</p>
   </div>
   <div class="panel" id="sendPanel" style="display:none">
     <div>Did I read some numbers wrong? Fix them by tapping, then share the photo with whoever looks after this app, to help it read better.</div>
@@ -280,8 +300,6 @@
   <div class="panel" id="colorPanel" style="display:none">
     <div>Which numbers came with the puzzle?</div>
     <div id="colorChips"></div>
-    <label><input type="checkbox" id="protectChk"> Remove as few of these as possible, even if more of the others have to go</label>
-    <label><input type="checkbox" id="answerChk"> Also check the other numbers against the puzzle's answer</label>
   </div>
 </div>
 
@@ -291,11 +309,12 @@
   <div id="pickerBox">
     <div id="pickerTitle"></div>
     <div id="pickerDigits"></div>
+    <div id="pickKind" class="chips"></div>
     <div class="row">
       <button class="btn" id="pickEmpty">Empty</button>
-      <button class="btn" id="pickPin">📌 This one is right</button>
+      <button class="btn" id="pickPin">✓ That's right</button>
     </div>
-    <button class="btn" id="pickCancel">Cancel</button>
+    <button class="btn" id="pickCancel">Done</button>
   </div>
 </div>
 

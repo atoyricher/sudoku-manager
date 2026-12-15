@@ -20,6 +20,16 @@
       var c = board.cells[i];
       if (c.empty) { c.digit = 0; c.confidence = 1; continue; }
       var r = reader.classify(c.feature, board.n);
+      if (c.alts) {
+        // a tilted magnet: the surest of its readings, as it is or turned
+        // upright either way
+        var best = r.confidence * (1 - r.turned);
+        c.alts.forEach(function (f) {
+          var ra = reader.classify(f, board.n), sc = ra.confidence * (1 - ra.turned);
+          if (sc > best) { best = sc; r = ra; c.feature = f; }
+        });
+        delete c.alts;
+      }
       c.digit = r.digit; c.confidence = r.confidence; c.taught = r.taught;
     }
   }
@@ -113,12 +123,50 @@
             classifyAll(board, reader);
           }
         }
+        doubtful(board);
         return { corners: corners, warped: board.warped, board: board, kind: 'magnets', tiles: true };
       }
     }
     var res = readGuessing(img, reader, copy(opts, { mode: 'numbers' }));
     if (!res.error) res.kind = 'magnets';
     return res;
+  }
+
+  /* Magnet boards: every magnet has a number, all printed the same size.
+   * A number much shorter than the rest is likely part of one (glare over
+   * the top of a 5 left a "9"); a magnet with no number found was likely
+   * read through glare. Both get low confidence, so the app asks (a ?). */
+  function doubtful(board) {
+    var hs = [], i, c, img = board.image || board.warped;
+    for (i = 0; i < board.cells.length; i++) { c = board.cells[i]; if (!c.empty && c.box) hs.push(c.box[3] - c.box[1]); }
+    if (hs.length < 5) return;
+    var mh = V.median(hs);
+    for (i = 0; i < board.cells.length; i++) {
+      c = board.cells[i];
+      if (!c.empty) {
+        if (c.box && c.box[3] - c.box[1] < mh * 0.75) { c.confidence = Math.min(c.confidence, 0.5); c.partial = true; }
+      } else if (img && c.rect) {
+        var t = V.tileAngle(img, c.rect[0], c.rect[1], c.rect[2], c.rect[3]);
+        // a magnet's size, square, and in the middle (not a neighbour's
+        // corner, a bag or a shadow along the edge)
+        if (t && t.fill >= 0.65 && t.area >= 0.22 && t.off <= 0.2) { c.unreadable = true; c.tileColour = middleColour(img, c.rect); }
+      }
+    }
+  }
+
+  /* Average colour of the middle of a cell, leaving out its darkest
+   * (ink) and lightest (glare) quarter. */
+  function middleColour(img, rect) {
+    var W = img.width, d = img.data, px = [], x, y;
+    var cw = rect[2] - rect[0], ch = rect[3] - rect[1];
+    for (y = Math.round(rect[1] + ch * 0.3); y < rect[3] - ch * 0.3; y++) for (x = Math.round(rect[0] + cw * 0.3); x < rect[2] - cw * 0.3; x++) {
+      var k = (y * W + x) * 4;
+      px.push([d[k], d[k + 1], d[k + 2], d[k] + d[k + 1] + d[k + 2]]);
+    }
+    px.sort(function (a, b) { return a[3] - b[3]; });
+    var out = [0, 0, 0], n = 0;
+    for (var i = Math.floor(px.length * 0.25); i < px.length * 0.75; i++) { out[0] += px[i][0]; out[1] += px[i][1]; out[2] += px[i][2]; n++; }
+    return n ? [out[0] / n, out[1] / n, out[2] / n] : null;
   }
 
   /* How well a reading fits what it was read as: how many pieces read

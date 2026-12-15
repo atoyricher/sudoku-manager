@@ -36,11 +36,11 @@
     edited: null,     // cells the user changed
     report: null,
     altIndex: 0,
-    view: 'clean',
+    view: 'photo',    // marks drawn on the photo by default (D49)
+    start: null,      // per square: true/false when the user said starting / added (D49)
+    skipUnsure: false,
     colors: null,     // colour groups
     startGroup: -1,   // which colour group is the puzzle's starting numbers
-    checkAnswer: false,
-    protect: store.get('protect') !== 'no', // take off as few starting pieces as possible
     goal: 'check',    // 'check' or 'solve' (D26)
     solution: null    // when solving: the finished board shown
   };
@@ -113,6 +113,7 @@
     var f = input.files && input.files[0];
     input.value = '';
     if (!f) return;
+    S.replay = null;
     $('homeMsg').innerHTML = '';
     busy(true, 'Looking at the board…');
     loadImageFile(f, function (err, canvas) {
@@ -240,8 +241,8 @@
   function setBoard(board) {
     S.board = board;
     var N = board.n * board.n;
-    S.values = []; S.pinned = []; S.edited = [];
-    for (var i = 0; i < N; i++) { S.values.push(board.cells[i].digit || 0); S.pinned.push(false); S.edited.push(false); }
+    S.values = []; S.pinned = []; S.edited = []; S.start = []; S.skipUnsure = false;
+    for (var i = 0; i < N; i++) { S.values.push(board.cells[i].digit || 0); S.pinned.push(false); S.edited.push(false); S.start.push(null); }
     S.colors = board.colorMode ? null : V.colorGroups(board.cells, board.br, board.bc);
     if (board.colorMode) {
       // A fairly full colour board teaches the palette for next time.
@@ -291,18 +292,67 @@
   }
 
   // ------------------------------------------------------------ checking
+  /* Is square i a starting piece (came with the puzzle)? The user's word
+   * first, then its colour group. */
+  function isStart(i) {
+    if (S.start[i] !== null) return S.start[i];
+    return !!(S.colors && S.startGroup >= 0 && S.colors.groups[i] === S.startGroup);
+  }
+  function startKnown() {
+    if (S.colors && S.startGroup >= 0) return true;
+    for (var i = 0; i < S.start.length; i++) if (S.start[i]) return true;
+    return false;
+  }
+
+  /* Check the board (D48, D49). With the starting pieces known this is the
+   * answer check, instant on every tap. Anything slower runs in the
+   * background checker and the verdict says "Checking…" meanwhile; taps
+   * never wait for it. A newer check replaces an older one. */
+  var checkId = 0, worker = null;
   function analyze() {
     var b = S.board, N = b.n * b.n, original = [];
-    for (var i = 0; i < N; i++) {
-      original.push(S.colors && S.startGroup >= 0 && !S.edited[i] && S.colors.groups[i] === S.startGroup && !!S.values[i]);
+    for (var i = 0; i < N; i++) original.push(!!S.values[i] && isStart(i));
+    var board = { n: b.n, br: b.br, bc: b.bc, cells: S.values.slice() };
+    var known = startKnown();
+    var id = ++checkId;
+    var r = known ? L.analyze(board, { original: original, byAnswer: true, fastOnly: true }) : { pending: true };
+    if (r.pending) {
+      var slow = { original: original, byAnswer: known, protectOriginal: known, timeMs: 4000 };
+      if (!checkInBackground(id, board, slow)) r = L.analyze(board, slow);
+      else r = { pending: true, removalSize: -1, removalSets: [], suggested: [], share: [], duplicates: [] };
     }
-    S.report = L.analyze({ n: b.n, br: b.br, bc: b.bc, cells: S.values }, {
-      pinned: S.pinned, original: original, checkAgainstOriginal: S.checkAnswer && S.startGroup >= 0,
-      protectOriginal: S.protect && S.startGroup >= 0
-    });
+    S.report = r;
     S.altIndex = 0;
     render();
     testLog();
+  }
+  function checkInBackground(id, board, opts) {
+    try {
+      if (!worker) {
+        worker = new Worker('checker.js');
+        worker.onmessage = function (e) {
+          if (e.data.id !== checkId || !S.board) return; // a newer check is on its way
+          S.report = e.data.report; S.altIndex = 0; render();
+        };
+        worker.onerror = function () { worker = null; };
+      }
+      worker.postMessage({ id: id, board: board, opts: opts });
+      return true;
+    } catch (e) { worker = null; return false; }
+  }
+
+  /* Squares to look at before the verdict: read unsurely, or starting pieces
+   * that can't all be right. "That's right" (pinned) or a fix clears them. */
+  function unsureCells() {
+    var out = [], prob = S.report && S.report.startProblem || [];
+    for (var i = 0; i < S.values.length; i++) {
+      var c = S.board.cells[i];
+      if (S.edited[i] || S.pinned[i]) continue;
+      // a magnet with no number found (glare): still ask
+      if (!S.values[i]) { if (c && c.unreadable) out.push(i); continue; }
+      if ((c && !c.empty && c.confidence < 0.8) || prob.indexOf(i) >= 0) out.push(i);
+    }
+    return out;
   }
 
   // ------------------------------------------------------------ test log
@@ -312,7 +362,7 @@
    * hosted copy. Failures are ignored. */
   var TEST_LOG = /^(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/.test(location.hostname);
   function testLog() {
-    if (!TEST_LOG || !S.board) return;
+    if (!TEST_LOG || !S.board || S.replay) return;
     var first = !S.shot;
     var msg = shotReport(first ? 'read' : 'update');
     if (first) {
@@ -333,18 +383,9 @@
     return r.removalSets[S.altIndex % r.removalSets.length];
   }
 
-  function pieceName(v) {
-    if (!S.board.colorMode) return 'The <b>' + sym(v) + '</b>';
-    return 'The <span class="sw" style="border-radius:8px;background:' + rgbCss(S.board.colors[v - 1]) + '"></span> one';
-  }
   /* How a value is written: 1-9, then A-G (10-16) on 16x16 boards. */
   function sym(v) { return v > 9 ? String.fromCharCode(55 + v) : String(v); }
   function rgbCss(c) { return 'rgb(' + Math.round(c[0]) + ',' + Math.round(c[1]) + ',' + Math.round(c[2]) + ')'; }
-
-  function cellName(i) {
-    var n = S.board.n;
-    return 'row ' + (Math.floor(i / n) + 1) + ', column ' + (i % n + 1);
-  }
 
   /* Solve (D26, D29): the answer to the board exactly as read, or null if
    * it can't be finished as it is. */
@@ -382,8 +423,8 @@
 
   function render() {
     renderReadAs();
+    renderReplay();
     var r = S.report, rem = currentRemoval(), v = $('verdict'), html = '';
-    var wrong = r.wrongVsAnswer || [];
     S.solution = S.goal === 'solve' ? findSolution() : null;
     if (S.goal === 'solve') {
       if (S.solution) {
@@ -404,39 +445,51 @@
       if (!S.sent) $('sendMsg').innerHTML = '';
       $('altBtn').style.display = 'none';
       $('viewBtn').innerHTML = S.view === 'clean' ? 'Show photo' : 'Show clean';
-      drawBoard([], []);
+      drawBoard([], unsureCells());
       $('legend').innerHTML = '';
       drawColorPanel();
       return;
     }
-    if (r.solved) {
-      v.className = 'good'; html = '🎉 Solved! Every number fits.';
+    var unsure = unsureCells(), prob = r.startProblem || [];
+    var piece = S.board.colorMode ? 'ball' : 'number';
+    var showRem = [];
+    if (unsure.length && !S.skipUnsure) {
+      // One screen (D49): the verdict waits until the unsure squares are looked at.
+      v.className = 'warn';
+      var probUnsure = unsure.filter(function (i) { return prob.indexOf(i) >= 0; }).length;
+      html = (probUnsure ? 'Some starting ' + piece + 's can\'t all be right: I read one wrong, or one was moved. ' : '') +
+        'Check the ' + (unsure.length === 1 ? 'square' : unsure.length + ' squares') + ' marked <span class="q">?</span>' +
+        '<div style="font-size:15px;font-weight:normal;margin-top:6px">Tap ' + (unsure.length === 1 ? 'it' : 'one') + ' to fix it, or to say it\'s right.</div>' +
+        '<button class="btn" id="skipUnsure" style="margin-top:8px">Check anyway</button>';
+    } else if (r.pending) {
+      v.className = 'warn';
+      html = '<span class="spin"></span> Checking the board…';
+    } else if (r.startProblem) {
+      v.className = 'bad';
+      html = 'The starting ' + piece + 's clash with each other, so this puzzle can\'t be finished as it is.' +
+        '<div style="font-size:15px;font-weight:normal;margin-top:6px">If I read one wrong, tap it to fix it. If one was moved, tap it and choose Added.</div>';
+    } else if (r.solved) {
+      v.className = 'good'; html = '🎉 Solved! Every ' + piece + ' is right.';
     } else if (r.ok) {
-      v.className = wrong.length ? 'warn' : 'good';
-      html = '✅ Nothing impossible here. Keep going!';
-      if (wrong.length) html += '<br>But ' + wrong.length + ' number' + (wrong.length > 1 ? 's don\'t' : ' doesn\'t') + ' match the puzzle\'s answer (yellow).';
+      v.className = 'good';
+      html = r.byAnswer ? '✅ Every ' + piece + ' so far is right. Keep going!' : '✅ Nothing impossible here. Keep going!';
     } else if (r.removalSize > 0) {
       v.className = 'bad';
-      var piece = S.board.colorMode ? 'ball' : 'number';
-      html = 'Remove ' + (r.removalSize === 1 ? 'this ' + piece : 'these ' + r.removalSize + ' ' + piece + 's') + ':<ul>';
-      for (var i = 0; i < rem.length; i++) html += '<li>' + pieceName(S.values[rem[i]]) + ' in ' + cellName(rem[i]) + '</li>';
-      html += '</ul>';
-      if (S.protect && r.startRemoved > 0) html += '<div style="font-size:15px;font-weight:normal;margin-top:6px">' +
-        (r.startRemoved === 1 ? 'One starting ' + piece + ' has' : r.startRemoved + ' starting ' + piece + 's have') +
-        ' to be removed too: the starting ' + piece + 's clash with each other, so one of them was moved.</div>';
-      if (r.removalSets.length > 1) html += '<div style="font-size:15px;font-weight:normal;margin-top:6px">There ' + (r.removalComplete ? 'are ' + r.removalSets.length : 'are lots of') + ' ways to fix it. This is one.</div>';
+      showRem = rem;
+      html = 'Take off the ' + (r.removalSize === 1 ? 'marked ' + piece : r.removalSize + ' marked ' + piece + 's') + '.';
+      if (!r.byAnswer && r.removalSets.length > 1) html += '<div style="font-size:15px;font-weight:normal;margin-top:6px">There are other ways to fix it. This is one.</div>';
     } else {
       v.className = 'bad';
-      html = 'This board is very mixed up. The numbers outlined in red clash with each other.';
+      html = 'This board is very mixed up. I couldn\'t work out what to take off.';
     }
     v.innerHTML = html;
     $('retake').style.display = tooUnsure() ? '' : 'none';
     $('sendPanel').style.display = S.found ? '' : 'none';
     if (!S.sent) $('sendMsg').innerHTML = '';
-    $('altBtn').style.display = r.removalSets.length > 1 ? '' : 'none';
+    $('altBtn').style.display = showRem.length && !r.byAnswer && r.removalSets.length > 1 ? '' : 'none';
     $('viewBtn').innerHTML = S.view === 'clean' ? 'Show photo' : 'Show clean';
-    drawBoard(rem, wrong);
-    drawLegend(rem, wrong);
+    drawBoard(showRem, unsure);
+    drawLegend(showRem, unsure);
     drawColorPanel();
   }
 
@@ -461,11 +514,11 @@
     return {
       id: S.shot, kind: kind, time: new Date().toISOString(),
       device: navigator.userAgent, screen: (window.screen ? screen.width + 'x' + screen.height : ''),
-      settings: { kind: S.kind, size: S.size, readAs: S.read ? S.read.kind : null, fit: S.read ? S.read.fit : null, protect: S.protect, checkAnswer: S.checkAnswer },
+      settings: { kind: S.kind, size: S.size, readAs: S.read ? S.read.kind : null, fit: S.read ? S.read.fit : null, byAnswer: !!(S.report && S.report.byAnswer) },
       board: { n: b.n, br: b.br, bc: b.bc, colorMode: !!b.colorMode, corners: S.corners,
         read: b.cells.map(function (c) { return c.digit || 0; }),
         confidence: b.cells.map(function (c) { return c.empty ? 1 : Math.round((c.confidence || 0) * 100) / 100; }) },
-      values: S.values, edited: S.edited, pinned: S.pinned,
+      values: S.values, edited: S.edited, pinned: S.pinned, start: S.start,
       groups: S.colors ? S.colors.groups : null, startGroup: S.startGroup,
       verdict: { ok: r.ok, solved: r.solved, removalSize: r.removalSize, suggested: r.suggested, ways: r.removalSets.length }
     };
@@ -570,7 +623,9 @@
 
   // ------------------------------------------------------------ drawing
   var canvas = $('boardCanvas');
-  function drawBoard(rem, wrong) {
+  /* rem: squares marked "take this off" (a red ring); unsure: squares
+   * marked ? (D49). */
+  function drawBoard(rem, unsure) {
     var b = S.board, n = b.n;
     var cssW = Math.min($('boardWrap').clientWidth || 340, 700);
     var dpr = window.devicePixelRatio || 1;
@@ -579,10 +634,9 @@
     var ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     var pad = 6, size = cssW - 2 * pad, cell = size / n;
-    var remSet = {}, wrongSet = {}, i;
+    var remSet = {}, unsureSet = {}, i;
     for (i = 0; i < rem.length; i++) remSet[rem[i]] = true;
-    for (i = 0; i < wrong.length; i++) wrongSet[wrong[i]] = true;
-    var share = S.report.share;
+    for (i = 0; i < unsure.length; i++) unsureSet[unsure[i]] = true;
 
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, cssW, cssW);
@@ -596,26 +650,17 @@
     }
     for (i = 0; i < n * n; i++) {
       var x = pad + (i % n) * cell, y = pad + Math.floor(i / n) * cell;
-      var fill = null;
-      if (remSet[i]) fill = 'rgba(230,40,40,0.38)';
-      else if (wrongSet[i]) fill = 'rgba(255,200,0,0.45)';
-      else if (share[i] > 0) fill = 'rgba(255,150,40,0.22)';
-      if (S.view !== 'photo' && S.colors && S.values[i] && !S.edited[i] && S.colors.groups[i] >= 0) {
+      var grp = groupOf(i);
+      if (S.view !== 'photo' && S.colors && S.values[i] && grp >= 0) {
         // the magnet's own colour, faintly, so the screen looks like the board
-        var pc = S.colors.papers[S.colors.groups[i]];
+        var pc = S.colors.papers[grp];
         ctx.fillStyle = 'rgba(' + Math.round(pc[0]) + ',' + Math.round(pc[1]) + ',' + Math.round(pc[2]) + ',0.35)';
         ctx.fillRect(x + 3, y + 3, cell - 6, cell - 6);
-      }
-      if (fill) { ctx.fillStyle = fill; ctx.fillRect(x, y, cell, cell); }
-      if (S.report.duplicates[i]) {
-        ctx.strokeStyle = '#d01010'; ctx.lineWidth = 3;
-        ctx.strokeRect(x + 4, y + 4, cell - 8, cell - 8);
       }
       var val = S.values[i];
       if (val) {
         var col = '#222';
-        if (S.colors && S.colors.groups[i] >= 0 && !S.edited[i]) col = inkColor(S.colors.colors[S.colors.groups[i]]);
-        if (S.edited[i]) col = '#111';
+        if (S.colors && grp >= 0) col = inkColor(S.colors.colors[grp]);
         if (S.board.colorMode) {
           var bc2 = S.board.colors[val - 1] || [128, 128, 128];
           if (S.view !== 'photo' || S.edited[i]) {
@@ -624,32 +669,35 @@
             ctx.strokeStyle = 'rgba(0,0,0,0.25)'; ctx.lineWidth = 1; ctx.stroke();
           }
         } else if (S.view === 'photo') {
-          // small label in the corner so the photo stays visible
-          ctx.fillStyle = 'rgba(255,255,255,0.85)';
-          ctx.fillRect(x + 2, y + 2, cell * 0.36, cell * 0.36);
+          // small, see-through label in the corner so the photo stays
+          // visible; a grey ? after it when unsure
+          ctx.fillStyle = 'rgba(255,255,255,0.55)';
+          ctx.fillRect(x + 2, y + 2, cell * (unsureSet[i] ? 0.56 : 0.36), cell * 0.36);
           ctx.fillStyle = '#000';
           ctx.font = 'bold ' + Math.round(cell * 0.3) + 'px Helvetica, Arial, sans-serif';
           ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
           ctx.fillText(sym(val), x + 2 + cell * 0.18, y + 2 + cell * 0.19);
+          if (unsureSet[i]) drawQ(ctx, x + 2 + cell * 0.45, y + 2 + cell * 0.19, cell * 0.3);
         } else {
           ctx.fillStyle = col;
           ctx.font = 'bold ' + Math.round(cell * 0.6) + 'px Helvetica, Arial, sans-serif';
           ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
           ctx.fillText(sym(val), x + cell / 2, y + cell / 2 + cell * 0.03);
+          if (unsureSet[i]) drawQ(ctx, x + cell * 0.84, y + cell * 0.3, cell * 0.32);
         }
         if (remSet[i]) {
-          ctx.strokeStyle = 'rgba(200,0,0,0.8)'; ctx.lineWidth = Math.max(2, cell * 0.06);
-          ctx.beginPath();
-          ctx.moveTo(x + cell * 0.18, y + cell * 0.18); ctx.lineTo(x + cell * 0.82, y + cell * 0.82);
-          ctx.moveTo(x + cell * 0.82, y + cell * 0.18); ctx.lineTo(x + cell * 0.18, y + cell * 0.82);
-          ctx.stroke();
+          // take this one off: a red ring around the piece
+          ctx.strokeStyle = '#e01010'; ctx.lineWidth = Math.max(3, cell * 0.09);
+          ctx.beginPath(); ctx.arc(x + cell / 2, y + cell / 2, cell * 0.42, 0, Math.PI * 2); ctx.stroke();
         }
-        var c = S.board.cells[i];
-        if (!S.edited[i] && !S.pinned[i] && c && !c.empty && c.confidence < 0.8) {
-          ctx.fillStyle = '#e07000';
-          ctx.font = 'bold ' + Math.round(cell * 0.26) + 'px Helvetica, Arial, sans-serif';
-          ctx.fillText('?', x + cell * 0.85, y + cell * 0.2);
-        }
+      }
+      if (!val && unsureSet[i]) {
+        // a magnet whose number couldn't be read
+        if (S.view === 'photo') {
+          ctx.fillStyle = 'rgba(255,255,255,0.55)';
+          ctx.fillRect(x + 2, y + 2, cell * 0.36, cell * 0.36);
+          drawQ(ctx, x + 2 + cell * 0.18, y + 2 + cell * 0.19, cell * 0.3);
+        } else drawQ(ctx, x + cell / 2, y + cell / 2, cell * 0.5);
       }
       if (!val && S.solution && S.view !== 'photo') {
         if (S.board.colorMode) {
@@ -664,10 +712,6 @@
           ctx.fillText(sym(S.solution.cells[i]), x + cell / 2, y + cell / 2 + cell * 0.03);
         }
       }
-      if (S.pinned[i]) {
-        ctx.font = Math.round(cell * 0.24) + 'px sans-serif';
-        ctx.fillText('📌', x + cell * 0.82, y + cell * 0.82);
-      }
     }
     // grid lines
     ctx.strokeStyle = '#333';
@@ -679,26 +723,31 @@
     }
   }
 
+  /* The grey ? after a number not read for sure. */
+  function drawQ(ctx, cx, cy, px) {
+    ctx.fillStyle = '#6b7280';
+    ctx.font = 'bold ' + Math.round(px) + 'px Helvetica, Arial, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('?', cx, cy);
+  }
+
+  /* Which colour group square i shows: its own, or the one the user said. */
+  function groupOf(i) {
+    if (!S.colors) return -1;
+    if (S.start[i] !== null && S.startGroup >= 0) return S.start[i] ? S.startGroup : 1 - S.startGroup;
+    return S.colors.groups[i];
+  }
+
   /* Darken/saturate an ink colour so it reads well on white. */
   function inkColor(rgb) {
     var mx = Math.max(rgb[0], rgb[1], rgb[2], 1), f = Math.min(1, 150 / mx);
     return 'rgb(' + Math.round(rgb[0] * f) + ',' + Math.round(rgb[1] * f) + ',' + Math.round(rgb[2] * f) + ')';
   }
 
-  function drawLegend(rem, wrong) {
+  function drawLegend(rem, unsure) {
     var parts = [];
-    if (rem.length) parts.push('<span class="sw" style="background:rgba(230,40,40,.38)"></span>remove this');
-    var dup = false, maybe = false, unsure = false, i;
-    for (i = 0; i < S.values.length; i++) {
-      if (S.report.duplicates[i]) dup = true;
-      if (S.report.share[i] > 0 && rem.indexOf(i) < 0) maybe = true;
-      var c = S.board.cells[i];
-      if (S.values[i] && !S.edited[i] && !S.pinned[i] && c && !c.empty && c.confidence < 0.8) unsure = true;
-    }
-    if (dup) parts.push('<span class="sw" style="border-color:#d01010"></span>same number twice in a row, column or box');
-    if (maybe) parts.push('<span class="sw" style="background:rgba(255,150,40,.22)"></span>could be this one instead');
-    if (wrong.length) parts.push('<span class="sw" style="background:rgba(255,200,0,.45)"></span>doesn\'t match the answer');
-    if (unsure) parts.push('<b style="color:#e07000">?</b> not sure I read it right');
+    if (rem.length) parts.push('<span class="ring"></span>take this piece off');
+    if (unsure.length) parts.push('<b>7</b><span class="q">?</span> not sure I read it right: tap to check');
     $('legend').innerHTML = parts.join('<br>');
   }
 
@@ -713,10 +762,6 @@
     }
     html += '<button class="chip' + (S.startGroup < 0 ? ' sel' : '') + '" data-g="-1">Don\'t know</button>';
     $('colorChips').innerHTML = html;
-    $('answerChk').checked = S.checkAnswer;
-    $('answerChk').disabled = S.startGroup < 0;
-    $('protectChk').checked = S.protect;
-    $('protectChk').disabled = S.startGroup < 0;
   }
   $('colorChips').onclick = function (e) {
     var t = e.target;
@@ -726,14 +771,13 @@
     store.set(hueKey(), S.startGroup >= 0 ? String(Math.round(hue(telltale(S.startGroup)))) : 'none');
     analyze();
   };
-  $('answerChk').onchange = function () { S.checkAnswer = this.checked; analyze(); };
-  $('protectChk').onchange = function () { S.protect = this.checked; store.set('protect', this.checked ? 'yes' : 'no'); analyze(); };
 
   // ------------------------------------------------------------ result buttons
   $('altBtn').onclick = function () { S.altIndex++; render(); };
   // "Check it" from a board Solve couldn't finish.
   $('verdict').onclick = function (e) {
     if (e.target && e.target.id === 'solveCheck') { setGoal('check'); render(); window.scrollTo(0, 0); }
+    if (e.target && e.target.id === 'skipUnsure') { S.skipUnsure = true; render(); }
   };
   $('viewBtn').onclick = function () { S.view = S.view === 'clean' ? 'photo' : 'clean'; render(); };
   $('newBtn').onclick = function () { show('check'); };
@@ -794,14 +838,45 @@
     }
     $('pickerDigits').innerHTML = html;
     $('pickerDigits').className = n > 9 ? 'many' : '';
-    $('pickerTitle').innerHTML = 'Row ' + (Math.floor(i / n) + 1) + ', column ' + (i % n + 1) + ': what ' + (S.board.colorMode ? 'colour' : n > 9 ? 'number or letter' : 'number') + ' is there?';
-    $('pickPin').innerHTML = S.pinned[i] ? '📌 Unpin' : '📌 This one is right';
+    $('pickerTitle').innerHTML = 'What ' + (S.board.colorMode ? 'colour' : n > 9 ? 'number or letter' : 'number') + ' is in this square?';
+    pickerKind();
+    $('pickPin').innerHTML = S.pinned[i] ? 'Undo “That\'s right”' : '✓ That\'s right';
     $('picker').className = 'on';
   }
-  function closePicker() { $('picker').className = ''; pickCell = -1; }
+  /* Starting / added switch: shown when the board has two kinds of piece (D49). */
+  function pickerKind() {
+    var i = pickCell, two = S.colors && !S.board.colorMode && S.startGroup >= 0;
+    $('pickKind').style.display = two ? '' : 'none';
+    if (!two) return;
+    var st = isStart(i), html = '';
+    for (var k = 0; k < 2; k++) {
+      var g = k === 0 ? S.startGroup : 1 - S.startGroup, on = (k === 0) === st;
+      html += '<button class="chip' + (on ? ' sel' : '') + '" data-start="' + (k === 0 ? 1 : 0) + '"><span class="tile" style="background:' +
+        rgbCss(S.colors.papers[g]) + ';color:' + rgbCss(S.colors.colors[g]) + '">5</span>' + (k === 0 ? 'Came with the puzzle' : 'Added') + '</button>';
+    }
+    $('pickKind').innerHTML = html;
+  }
+  $('pickKind').onclick = function (e) {
+    var t = e.target;
+    while (t && t !== this && !t.getAttribute('data-start')) t = t.parentNode;
+    if (!t || t === this) return;
+    S.start[pickCell] = t.getAttribute('data-start') === '1';
+    S.pinned[pickCell] = true; // looked at: no more ?
+    pickerKind();
+    pickChanged = true;
+  };
+  var pickChanged = false;
+  /* Close at once; the check runs after the screen has had a chance to
+   * redraw, so a tap never looks frozen (D49). */
+  function closePicker(fn) {
+    $('picker').className = ''; var i = pickCell; pickCell = -1;
+    var changed = pickChanged; pickChanged = false;
+    if (fn || changed) later(function () { if (fn) fn(i); analyze(); });
+  }
   function setCell(v) {
-    var i = pickCell, c = S.board.cells[i];
-    if (S.values[i] !== v) {
+    closePicker(function (i) {
+      var c = S.board.cells[i];
+      if (S.values[i] === v) { S.pinned[i] = true; return; } // same as read: that's right
       S.values[i] = v; S.edited[i] = true;
       if (v && c && !c.empty && c.feature) {
         reader.teach(c.feature, v);
@@ -809,19 +884,17 @@
         // Re-read the other cells: the fix may match them too.
         for (var j = 0; j < S.board.cells.length; j++) {
           var cj = S.board.cells[j];
-          if (j === i || S.edited[j] || cj.empty) continue;
+          if (j === i || S.edited[j] || S.pinned[j] || cj.empty) continue;
           var r = reader.classify(cj.feature, S.board.n);
           if (r.taught) { S.values[j] = r.digit; cj.digit = r.digit; cj.confidence = r.confidence; }
         }
       }
-    }
-    closePicker();
-    analyze();
+    });
   }
   $('pickerDigits').onclick = function (e) { var d = e.target.getAttribute && e.target.getAttribute('data-d'); if (d) setCell(+d); };
   $('pickEmpty').onclick = function () { setCell(0); };
-  $('pickPin').onclick = function () { S.pinned[pickCell] = !S.pinned[pickCell]; closePicker(); analyze(); };
-  $('pickCancel').onclick = closePicker;
+  $('pickPin').onclick = function () { closePicker(function (i) { S.pinned[i] = !S.pinned[i]; }); };
+  $('pickCancel').onclick = function () { closePicker(); };
   $('picker').onclick = function (e) { if (e.target === this) closePicker(); };
 
   // ------------------------------------------------------------ corner editing
@@ -952,11 +1025,74 @@
     c.width = Math.round(v.videoWidth * f); c.height = Math.round(v.videoHeight * f);
     c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
     stopLive();
+    S.replay = null;
     busy(true, 'Looking at the board…');
     later(function () { usePhoto(c, null); });
   }
   $('liveSnap').onclick = snap;
   $('liveBack').onclick = function () { stopLive(); show('check'); };
+
+  // ------------------------------------------------------------ replay (D50)
+  /* Testing from the Mac only: run a saved photo through again, as if just
+   * taken, and compare what was read with its truth file when there is one.
+   * Replays aren't logged back. */
+  if (TEST_LOG) $('replayBtn').style.display = '';
+  $('replayBack').onclick = function () { show('check'); };
+  $('replayBtn').onclick = function () {
+    show('replay');
+    $('replayList').innerHTML = 'Loading…';
+    getUrl('/replay/list', 'json', function (list) {
+      if (!list) { $('replayList').innerHTML = 'The test server on the Mac needs restarting (tools/devserver.py) to replay photos.'; return; }
+      $('replayList').innerHTML = list.map(function (p, k) {
+        return '<button data-k="' + k + '"><img loading="lazy" alt="" src="/replay/thumb/' + p.dir + '/' + p.name + '">' +
+          '<span>' + (p.truth ? '✓ ' : '') + p.name + (p.dir === 'phone' ? '' : ' (' + p.dir + ')') + '</span></button>';
+      }).join('');
+      $('replayList').onclick = function (e) {
+        var t = e.target; while (t && t !== this && !t.getAttribute('data-k')) t = t.parentNode;
+        if (t && t !== this) replay(list[+t.getAttribute('data-k')]);
+      };
+    });
+  };
+  function getUrl(url, type, cb) {
+    var x = new XMLHttpRequest();
+    x.open('GET', url); x.responseType = type;
+    x.onload = function () { cb(x.status === 200 ? x.response : null); };
+    x.onerror = function () { cb(null); };
+    x.send();
+  }
+  function replay(p) {
+    busy(true, 'Looking at the board…');
+    var base = '/replay/photo/' + p.dir + '/' + encodeURIComponent(p.name);
+    getUrl(base, 'blob', function (blob) {
+      if (!blob) { busy(false); return; }
+      var done = function (truth) {
+        loadImageFile(blob, function (err, canvas) {
+          if (err) { busy(false); return; }
+          later(function () { S.replay = { name: p.name, truth: truth }; usePhoto(canvas, null); });
+        });
+      };
+      if (p.truth) getUrl(base.replace('/photo/', '/truth/'), 'json', done); else done(null);
+    });
+  }
+  /* What the replay read differently from the photo's truth. */
+  function renderReplay() {
+    var rp = S.replay, el = $('replayPanel');
+    if (!rp || !S.board) { el.style.display = 'none'; return; }
+    el.style.display = '';
+    var html = '🧪 Replay of <b>' + rp.name + '</b>';
+    var t = rp.truth, n = S.board.n;
+    if (t && t.n === n) {
+      var diff = [], col = [];
+      for (var i = 0; i < n * n; i++) {
+        var name = 'r' + (Math.floor(i / n) + 1) + 'c' + (i % n + 1);
+        if ((S.values[i] || 0) !== (t.cells[i] || 0)) diff.push(name + ' read ' + (S.values[i] || 'empty') + ', is ' + (t.cells[i] || 'empty'));
+        else if (t.original && t.cells[i] && S.startGroup >= 0 && isStart(i) !== !!t.original[i]) col.push(name + ' is ' + (t.original[i] ? 'purple' : 'blue'));
+      }
+      html += '<br>' + (diff.length ? diff.length + ' read wrong: ' + diff.join('; ') : 'Every square read right.');
+      if (col.length) html += '<br>Colour wrong: ' + col.join('; ');
+    } else if (t) html += '<br>Its truth is a ' + t.n + ' × ' + t.n + ' board; this was read as ' + n + ' × ' + n + '.';
+    el.innerHTML = html;
+  }
 
   window.addEventListener('resize', function () { if (S.report && $('result').className.indexOf('on') >= 0) render(); });
 

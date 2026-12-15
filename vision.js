@@ -429,11 +429,12 @@
       var dark = 0;
       for (y = p.miny; y <= p.maxy; y++) for (x = p.minx; x <= p.maxx; x++) if (g[y * w + x] < white * 0.4) dark++;
       if (dark > bw * bh * 0.21) continue;
-      pts.push({ x: (p.minx + p.maxx + 1) / 2, y: (p.miny + p.maxy + 1) / 2, h: bh });
+      pts.push({ x: (p.minx + p.maxx + 1) / 2, y: (p.miny + p.maxy + 1) / 2, h: bh, w: bw });
     }
     var o2 = {};
     for (var key in opts || {}) o2[key] = opts[key];
     o2.spacing = 1.05;
+    o2.steps = true;
     return gridFromPoints(pts, small, o2);
   }
 
@@ -441,6 +442,7 @@
     opts = opts || {};
     var TOL = opts.tol || 0.2, MINFIT = opts.minFit || 0.75, RE = Math.max(0.3, TOL), i, k;
     if (pts.length < NG_MIN) return null;
+    var pts0 = pts;
     // numbers on one board are about the same size
     var mh = median(pts.map(function (q) { return q.h; }));
     pts = pts.filter(function (q) { return q.h > mh * 0.75 && q.h < mh * 1.33; });
@@ -477,12 +479,13 @@
     // The nearest neighbour is usually the next square; on a sparse board it
     // may be two or three squares away.
     var md = median(nn), lat = null;
-    for (k = 1; k <= 3 && !lat; k++) {
+    for (k = 1; k <= 3 && !lat && !opts.forceSteps; k++) {
       if (md / k < mh * (opts.spacing || 1.2)) break;
       var f = fits(md / k);
       if (f.ok >= MINFIT) lat = f;
     }
-    if (!lat) return null;
+    var grid;
+    if (lat) {
     // Across and down may differ (the camera's angle): each its own spacing.
     function axisFit(ax) {
       var vals = uv.map(function (q) { return q[ax]; }), best = null;
@@ -495,7 +498,14 @@
       return best;
     }
     var au = axisFit(0), av = axisFit(1);
-    var grid = uv.map(function (q) { return [Math.round((q[0] - au.ph) / au.sp), Math.round((q[1] - av.ph) / av.sp)]; });
+    grid = uv.map(function (q) { return [Math.round((q[0] - au.ph) / au.sp), Math.round((q[1] - av.ph) / av.sp)]; });
+    } else {
+      // A steep angle: squares far off look much smaller, so no one spacing
+      // fits. Step from square to neighbouring square instead.
+      var lab = opts.steps ? labelBySteps(pts0, th) : null;
+      if (!lab) return null;
+      pts = lab.pts; grid = lab.grid;
+    }
     var img2 = pts.map(function (q) { return [q.x, q.y]; });
     // Fit the perspective to every number, re-assign rows and columns
     // through it, and drop numbers more than 0.3 of a square off.
@@ -547,6 +557,14 @@
         for (k = 0; k < nbox; k++) off[k] = off[k] ? [off[k][0] - mu[0] / cntb, off[k][1] - mu[1] / cntb] : [0, 0];
       }
     }
+    // One spacing fitted but gave the wrong shape: try stepping instead.
+    function retry() {
+      if (!lat || !opts.steps) return null;
+      var o3 = {};
+      for (var key in opts) o3[key] = opts[key];
+      o3.forceSteps = true;
+      return gridFromPoints(pts0, small, o3);
+    }
     // Rows and columns: the run of indices holding numbers, without strays
     // past an empty row (a number on something beside the board).
     function span(ax) {
@@ -559,14 +577,91 @@
       return [lo, hi];
     }
     var su = span(0), sv = span(1), n = su[1] - su[0] + 1;
-    if (n !== sv[1] - sv[0] + 1 || [4, 6, 9, 16].indexOf(n) < 0) return null;
-    if (opts.n && n !== opts.n) return null;
+    if (n !== sv[1] - sv[0] + 1 || [4, 6, 9, 16].indexOf(n) < 0) return retry();
+    if (opts.n && n !== opts.n) return retry();
     var found = 0;
     for (i = 0; i < pts.length; i++) if (use[i] && grid[i][0] >= su[0] && grid[i][0] <= su[1] && grid[i][1] >= sv[0] && grid[i][1] <= sv[1]) found++;
-    if (found < Math.max(NG_MIN, n)) return null;
+    if (found < Math.max(NG_MIN, n)) return retry();
     var c = [[su[0] - 0.5, sv[0] - 0.5], [su[1] + 0.5, sv[0] - 0.5], [su[1] + 0.5, sv[1] + 0.5], [su[0] - 0.5, sv[1] + 0.5]];
     var sc = small.scale;
     return { corners: c.map(function (q) { var p2 = applyH(H, q[0], q[1]); return [(p2[0] + 0.5) * sc, (p2[1] + 0.5) * sc]; }), n: n, found: found, offsets: off };
+  }
+
+  /* Rows and columns by stepping between neighbours (2026-12-14 board: a
+   * photo from below, top squares about half the size of the bottom ones).
+   * Each step is measured in the size of the two squares it joins, so the
+   * perspective doesn't matter. Returns the squares reached and their
+   * (column, row), counted from the start square. */
+  function labelBySteps(P, th) {
+    var i, k, ct = Math.cos(th), st = Math.sin(th);
+    // the size across the photo: a plane through the squares' heights,
+    // fitted again without the squares far off it (things beside the board)
+    function plane(Q) {
+      var A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], b = [0, 0, 0];
+      Q.forEach(function (q) {
+        var r = [1, q.x, q.y];
+        for (var a = 0; a < 3; a++) { b[a] += r[a] * q.h; for (var c = 0; c < 3; c++) A[a][c] += r[a] * r[c]; }
+      });
+      return solve3(A, b);
+    }
+    var pts = P, co = null;
+    for (var round = 0; round < 3; round++) {
+      co = plane(pts);
+      if (!co) return null;
+      pts = P.filter(function (q) { var e = co[0] + co[1] * q.x + co[2] * q.y; return e > 0 && q.h > e * 0.8 && q.h < e * 1.25; });
+      if (pts.length < NG_MIN) return null;
+    }
+    // only for a real slant: the far squares clearly smaller than the near,
+    // and the sizes following the slant closely
+    var es = pts.map(function (q) { return co[0] + co[1] * q.x + co[2] * q.y; });
+    var dev = median(pts.map(function (q, j) { return Math.abs(q.h - es[j]) / es[j]; }));
+    if (Math.max.apply(null, es) < Math.min.apply(null, es) * 1.35 || dev > 0.08) return null;
+    var uv = pts.map(function (q) { return [q.x * ct + q.y * st, -q.x * st + q.y * ct, q.w || q.h, q.h]; });
+    function step(a, b2) {
+      var sw = (uv[a][2] + uv[b2][2]) / 2, sh = (uv[a][3] + uv[b2][3]) / 2;
+      return [(uv[b2][0] - uv[a][0]) / sw, (uv[b2][1] - uv[a][1]) / sh];
+    }
+    // the gap from one square to the next, in square sizes
+    var near = [];
+    for (i = 0; i < uv.length; i++) {
+      var best = Infinity;
+      for (k = 0; k < uv.length; k++) if (k !== i) { var d = step(i, k), dd = Math.sqrt(d[0] * d[0] + d[1] * d[1]); if (dd < best) best = dd; }
+      if (best > 0.9 && best < 1.8) near.push(best);
+    }
+    if (near.length < NG_MIN / 2) return null;
+    var R = median(near), TOLS = 0.35, edges = uv.map(function () { return []; });
+    for (i = 0; i < uv.length; i++) for (k = 0; k < uv.length; k++) {
+      if (k === i) continue;
+      var s2 = step(i, k), du = s2[0] / R, dv = s2[1] / R, ru = Math.round(du), rv = Math.round(dv);
+      if ((ru || rv) && Math.abs(ru) <= 2 && Math.abs(rv) <= 2 && Math.abs(du - ru) < TOLS && Math.abs(dv - rv) < TOLS) edges[i].push([k, ru, rv]);
+    }
+    var start = 0;
+    for (i = 1; i < uv.length; i++) if (edges[i].length > edges[start].length) start = i;
+    var grid = uv.map(function () { return null; }), queue = [start];
+    grid[start] = [0, 0];
+    while (queue.length) {
+      var a = queue.shift();
+      edges[a].forEach(function (e) {
+        if (grid[e[0]]) return;
+        grid[e[0]] = [grid[a][0] + e[1], grid[a][1] + e[2]];
+        queue.push(e[0]);
+      });
+    }
+    var outP = [], outG = [];
+    for (i = 0; i < uv.length; i++) if (grid[i]) { outP.push(pts[i]); outG.push(grid[i]); }
+    return outP.length >= NG_MIN ? { pts: outP, grid: outG } : null;
+  }
+
+  function solve3(A, b) {
+    var M = A.map(function (r, i) { return r.concat([b[i]]); }), i, j, c;
+    for (c = 0; c < 3; c++) {
+      var p = c;
+      for (i = c + 1; i < 3; i++) if (Math.abs(M[i][c]) > Math.abs(M[p][c])) p = i;
+      var t = M[c]; M[c] = M[p]; M[p] = t;
+      if (Math.abs(M[c][c]) < 1e-9) return null;
+      for (i = 0; i < 3; i++) if (i !== c) { var f = M[i][c] / M[c][c]; for (j = c; j < 4; j++) M[i][j] -= f * M[c][j]; }
+    }
+    return [M[0][3] / M[0][0], M[1][3] / M[1][1], M[2][3] / M[2][2]];
   }
 
   function applyH(H, u, v) {
@@ -966,15 +1061,22 @@
     }
 
     // Average colours of the ink and of the paper around it.
-    var ink = [0, 0, 0], paper = [0, 0, 0], ni = 0, np = 0;
+    // The paper close around the number counts on its own: a magnet's
+    // colour, without the white board or a bag over its corner.
+    var ink = [0, 0, 0], paper = [0, 0, 0], near = [0, 0, 0], ni = 0, np = 0, nn2 = 0;
+    var nx0 = mx0 - (mx1 - mx0) * 0.35, nx1 = mx1 + (mx1 - mx0) * 0.35, ny0 = my0 - (my1 - my0) * 0.15, ny1 = my1 + (my1 - my0) * 0.15;
     for (y = 0; y < h; y++) {
       for (x = 0; x < w; x++) {
         k = ((ay + y) * S + ax + x) * 4;
         var lab = cc.labels[y * w + x];
         if (lab && keep[lab]) { ink[0] += d[k]; ink[1] += d[k + 1]; ink[2] += d[k + 2]; ni++; }
-        else if (!mask[y * w + x]) { paper[0] += d[k]; paper[1] += d[k + 1]; paper[2] += d[k + 2]; np++; }
+        else if (!mask[y * w + x]) {
+          paper[0] += d[k]; paper[1] += d[k + 1]; paper[2] += d[k + 2]; np++;
+          if (x >= nx0 && x <= nx1 && y >= ny0 && y <= ny1) { near[0] += d[k]; near[1] += d[k + 1]; near[2] += d[k + 2]; nn2++; }
+        }
       }
     }
+    if (nn2 >= 20) { paper = near; np = nn2; }
     for (c = 0; c < 3; c++) { ink[c] /= Math.max(1, ni); paper[c] /= Math.max(1, np); }
     return {
       empty: false, feature: feat, ink: ink, paper: paper,
@@ -1171,11 +1273,89 @@
         var dx = Math.round(o[0] * q), dy = Math.round(o[1] * q);
         var x0 = Math.max(0, xs[c] + dx), y0 = Math.max(0, ys[r] + dy), x1 = Math.min(S, xs[c + 1] + dx), y1 = Math.min(S, ys[r + 1] + dy);
         var cell = readCell(warped, x0, y0, x1, y1);
+        if (!cell.empty) tiltedReads(cell, warped, x0, y0, x1, y1);
         cell.rect = [x0, y0, x1, y1];
         cells.push(cell);
       }
     }
     return { n: info.n, br: info.br, bc: info.bc, xs: xs, ys: ys, cells: cells, scores: info.scores, image: warped };
+  }
+
+  /* A magnet turned well off straight (2026-12-14: a 4 turned about 45
+   * degrees read as 7): read it again turned upright. Which way is up isn't
+   * known, so both nearest turns are kept (cell.alts) for the reader to
+   * choose the surer one. */
+  var TILT_MIN = 20;
+  function tiltedReads(cell, img, x0, y0, x1, y1) {
+    var t = tileAngle(img, x0, y0, x1, y1);
+    if (!t || Math.abs(t.angle) < TILT_MIN || t.fill < 0.6) return;
+    var a = t.angle, other = a > 0 ? a - 90 : a + 90, alts = [];
+    [a, other].forEach(function (deg) {
+      var rc = readCell(rotateCrop(img, x0, y0, x1, y1, deg), 0, 0, x1 - x0, y1 - y0);
+      if (!rc.empty) alts.push(rc.feature);
+    });
+    if (alts.length) { cell.alts = alts; cell.tilt = a; }
+  }
+
+  /* The angle of the magnet square in a cell (-45..45 degrees): the turn
+   * whose bounding box around the square's outline is smallest. fill: how
+   * much of that box the square fills. null when there's no square. */
+  function tileAngle(img, x0, y0, x1, y1) {
+    var W = img.width, d = img.data, cw = x1 - x0, ch = y1 - y0, n = cw * ch, i, x, y, e;
+    if (cw < 10 || ch < 10) return null;
+    var lum = new Float32Array(n);
+    for (y = 0; y < ch; y++) for (x = 0; x < cw; x++) {
+      var k = ((y0 + y) * W + x0 + x) * 4;
+      lum[y * cw + x] = (d[k] * 77 + d[k + 1] * 150 + d[k + 2] * 29) >> 8;
+    }
+    var srt = Array.prototype.slice.call(lum).sort(function (p, q) { return p - q; }), white = srt[Math.floor(n * 0.9)];
+    var m = new Uint8Array(n);
+    for (i = 0; i < n; i++) m[i] = lum[i] < white * 0.82 ? 1 : 0;
+    // wear away thin grid lines
+    for (e = 0; e < 2; e++) {
+      var m2 = new Uint8Array(n);
+      for (y = 1; y < ch - 1; y++) for (x = 1; x < cw - 1; x++) {
+        i = y * cw + x;
+        m2[i] = m[i] && m[i - 1] && m[i + 1] && m[i - cw] && m[i + cw] ? 1 : 0;
+      }
+      m = m2;
+    }
+    var cc = components(m, cw, ch), big = null;
+    for (i = 0; i < cc.comps.length; i++) if (!big || cc.comps[i].n > big.n) big = cc.comps[i];
+    if (!big || big.n < n * 0.15) return null;
+    var lb = cc.labels, pts = [];
+    for (y = 0; y < ch; y++) for (x = 0; x < cw; x++) {
+      i = y * cw + x;
+      if (lb[i] !== big.id) continue;
+      if (x === 0 || y === 0 || x === cw - 1 || y === ch - 1 || lb[i - 1] !== big.id || lb[i + 1] !== big.id || lb[i - cw] !== big.id || lb[i + cw] !== big.id) pts.push(x, y);
+    }
+    var bestA = 0, bestArea = Infinity;
+    for (var deg = -45; deg < 45; deg++) {
+      var r = deg * Math.PI / 180, c = Math.cos(r), s2 = Math.sin(r), u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+      for (i = 0; i < pts.length; i += 2) {
+        var u = pts[i] * c + pts[i + 1] * s2, v = -pts[i] * s2 + pts[i + 1] * c;
+        if (u < u0) u0 = u; if (u > u1) u1 = u; if (v < v0) v0 = v; if (v > v1) v1 = v;
+      }
+      var area = (u1 - u0) * (v1 - v0);
+      if (area < bestArea) { bestArea = area; bestA = deg; }
+    }
+    return { angle: bestA, fill: big.n / bestArea, area: big.n / n,
+      off: Math.max(Math.abs(big.sx / big.n - cw / 2) / cw, Math.abs(big.sy / big.n - ch / 2) / ch) };
+  }
+
+  /* The cell's pixels turned deg degrees about its middle (edges repeated). */
+  function rotateCrop(img, x0, y0, x1, y1, deg) {
+    var W = img.width, H = img.height, d = img.data, cw = x1 - x0, ch = y1 - y0;
+    var out = new Uint8ClampedArray(cw * ch * 4), r = deg * Math.PI / 180, c = Math.cos(r), s2 = Math.sin(r);
+    var mx = cw / 2, my = ch / 2;
+    for (var y = 0; y < ch; y++) for (var x = 0; x < cw; x++) {
+      var dx = x + 0.5 - mx, dy = y + 0.5 - my;
+      var sx = Math.round(x0 + mx + dx * c - dy * s2 - 0.5), sy = Math.round(y0 + my + dx * s2 + dy * c - 0.5);
+      sx = Math.max(0, Math.min(W - 1, sx)); sy = Math.max(0, Math.min(H - 1, sy));
+      var k = (sy * W + sx) * 4, o = (y * cw + x) * 4;
+      out[o] = d[k]; out[o + 1] = d[k + 1]; out[o + 2] = d[k + 2]; out[o + 3] = 255;
+    }
+    return { width: cw, height: ch, data: out };
   }
 
   /* Split the numbers into two colour groups (e.g. purple starting numbers
@@ -1293,6 +1473,16 @@
     for (k2 = 0; k2 < 3; k2++) {
       cols[0][k2] /= cnt[0]; cols[1][k2] /= cnt[1]; papers[0][k2] /= cnt[0]; papers[1][k2] /= cnt[1];
     }
+    // A magnet whose number couldn't be read (glare) still has a colour:
+    // the group whose squares' tint is nearest.
+    function tint(c) { var m = (c[0] + c[1] + c[2]) / 3 || 1; return [c[0] / m, c[1] / m, c[2] / m]; }
+    var t0 = tint(papers[0]), t1 = tint(papers[1]);
+    for (i = 0; i < cells.length; i++) {
+      if (!cells[i].empty || !cells[i].tileColour) continue;
+      var tc = tint(cells[i].tileColour), d0 = 0, d1 = 0;
+      for (k2 = 0; k2 < 3; k2++) { d0 += Math.pow(tc[k2] - t0[k2], 2); d1 += Math.pow(tc[k2] - t1[k2], 2); }
+      groups[i] = d0 <= d1 ? 0 : 1;
+    }
     // colors: ink of each group; papers: the squares' own colour
     return { groups: groups, colors: cols, papers: papers, separation: best.ratio };
   }
@@ -1307,6 +1497,7 @@
     findGridLines: findGridLines,
     findNumberGrid: findNumberGrid,
     findTileGrid: findTileGrid,
+    tileAngle: tileAngle,
     homography: homography,
     warp: warp,
     profiles: profiles,

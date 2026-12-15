@@ -324,6 +324,56 @@
     for (i = 0; i < N; i++) dup.push(false);
     for (i = 0; i < pairs.length; i++) { dup[pairs[i][0]] = true; dup[pairs[i][1]] = true; }
 
+    // By the answer (D48): when the starting pieces lead to exactly one
+    // answer, every other piece that differs from it is wrong: mark them all,
+    // never a starting piece. Fast, so it can run on every tap. Starting
+    // pieces that can't all be right are reported (probably a misread), not
+    // removed. Only when the starting pieces allow several answers is the
+    // slow search needed; opts.fastOnly then returns { pending: true }.
+    if (opts.byAnswer) {
+      var start = [], anyStart = false;
+      for (i = 0; i < N; i++) { start.push(original[i] && cells[i] ? cells[i] : 0); if (start[i]) anyStart = true; }
+      if (anyStart) {
+        var startPairs = duplicatePairs(g, start), bad = null, sres = null;
+        if (startPairs.length) {
+          bad = [];
+          for (i = 0; i < startPairs.length; i++) for (j = 0; j < 2; j++) if (bad.indexOf(startPairs[i][j]) < 0) bad.push(startPairs[i][j]);
+        } else {
+          sres = solve(g, start, 2, 300000);
+          if (sres.count === 0 && sres.complete) {
+            bad = obstruction(g, start);
+            if (!bad) {
+              // No simple reason: the fewest starting pieces to take off, briefly.
+              // Any of them could be the misread one, so all are reported.
+              var few = minimalRemovals(g, start, { maxK: 3, maxSets: 12, timeMs: 300 });
+              bad = [];
+              for (i = 0; i < few.sets.length; i++) for (j = 0; j < few.sets[i].length; j++) if (bad.indexOf(few.sets[i][j]) < 0) bad.push(few.sets[i][j]);
+            }
+          }
+        }
+        var base = { n: n, br: shape[0], bc: shape[1], duplicates: dup, duplicatePairs: pairs };
+        if (bad) {
+          base.startProblem = bad; base.ok = false; base.solved = false;
+          base.removalSize = -1; base.removalSets = []; base.suggested = []; base.share = [];
+          return base;
+        }
+        if (sres.count === 1) {
+          var wrongs = [], emptyN = 0;
+          for (i = 0; i < N; i++) {
+            if (!cells[i]) emptyN++;
+            else if (!start[i] && cells[i] !== sres.solution[i]) wrongs.push(i);
+          }
+          base.byAnswer = true; base.answer = sres.solution;
+          base.removalSize = wrongs.length; base.removalSets = [wrongs]; base.removalComplete = true;
+          base.suggested = wrongs; base.share = []; base.startRemoved = 0;
+          base.ok = wrongs.length === 0; base.solved = base.ok && emptyN === 0;
+          return base;
+        }
+        if (opts.fastOnly) { base.pending = true; base.removalSize = -1; base.removalSets = []; base.suggested = []; base.share = []; return base; }
+        opts.protectOriginal = true;
+      }
+    }
+
     var rem = opts.protectOriginal ? protectedRemovals(g, cells, original, opts) : null;
     if (!rem || rem.size < 0) rem = minimalRemovals(g, cells, opts);
 
