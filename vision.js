@@ -951,7 +951,7 @@
     // Split the cell into ink and background. Try the whole cell first; if
     // that only separates a coloured square from the board around it (the
     // number merges into the square), split again inside the square alone.
-    var region = null, mask = null, cc = null, main = null, p, attempt;
+    var region = null, mask = null, cc = null, main = null, p, attempt, joined = null;
     for (attempt = 0; attempt < 2 && !main; attempt++) {
       var best = null, bestCh = 0, total = 0;
       for (c = 0; c < 4; c++) {
@@ -982,6 +982,7 @@
       }
       // The number: biggest blob near the middle that isn't a magnet edge or
       // a grid line (those run along the border).
+      var shorts = [];
       for (i = 0; i < cc.comps.length; i++) {
         p = cc.comps[i];
         var pw = p.maxx - p.minx + 1, ph = p.maxy - p.miny + 1;
@@ -1000,8 +1001,24 @@
         if (p.minx === 0 && p.maxx === w - 1 && ph < h * 0.12) continue;
         var cx = p.sx / p.n, cy = p.sy / p.n;
         if (Math.abs(cx - w / 2) > w * 0.3 || Math.abs(cy - h / 2) > h * 0.3) continue;
-        if (ph < h * 0.25) continue;
+        if (ph < h * 0.25) { shorts.push(p); continue; }
         if (!main || p.n > main.n) main = p;
+      }
+      // A glare streak across the number cuts it into pieces too short to
+      // count alone (real board, 2026-12-10 and -14, D59): pieces stacked in
+      // the middle that together are as tall as a number are taken as one.
+      if (!main && shorts.length >= 2) {
+        var ux0 = w, uy0 = h, ux1 = 0, uy1 = 0, un = 0, usx = 0, usy = 0;
+        for (i = 0; i < shorts.length; i++) {
+          p = shorts[i];
+          ux0 = Math.min(ux0, p.minx); uy0 = Math.min(uy0, p.miny); ux1 = Math.max(ux1, p.maxx); uy1 = Math.max(uy1, p.maxy);
+          un += p.n; usx += p.sx; usy += p.sy;
+        }
+        if (uy1 - uy0 + 1 >= h * 0.3 && ux1 - ux0 + 1 <= w * 0.7 && uy1 - uy0 + 1 <= h * 0.8 &&
+            Math.abs(usx / un - w / 2) <= w * 0.25 && Math.abs(usy / un - h / 2) <= h * 0.25) {
+          shorts.sort(function (a, b) { return b.n - a.n; });
+          main = shorts[0]; joined = shorts.slice(1);
+        }
       }
       if (!main && !region) {
         // The square: the side of the split that most of the middle is on.
@@ -1035,6 +1052,12 @@
         mx0 = Math.min(mx0, p.minx); my0 = Math.min(my0, p.miny);
         mx1 = Math.max(mx1, p.maxx); my1 = Math.max(my1, p.maxy);
       }
+    }
+
+    for (i = 0; joined && i < joined.length; i++) {
+      p = joined[i]; keep[p.id] = true;
+      mx0 = Math.min(mx0, p.minx); my0 = Math.min(my0, p.miny);
+      mx1 = Math.max(mx1, p.maxx); my1 = Math.max(my1, p.maxy);
     }
 
     // Scale into FIT x FIT keeping its shape, centred in FEAT x FEAT,

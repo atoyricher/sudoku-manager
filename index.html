@@ -35,7 +35,9 @@
   #boardCanvas { display: block; width: 100%; height: auto; touch-action: manipulation; }
   .legend { font-size: 14px; color: #444; margin: 10px 2px; line-height: 1.8; }
   .ring { display: inline-block; width: 16px; height: 16px; border-radius: 50%; border: 3px solid #e01010; vertical-align: -4px; margin-right: 6px; box-sizing: border-box; }
-  .q { color: #6b7280; font-weight: bold; margin-right: 4px; }
+  .q { color: #f07800; font-weight: bold; margin-right: 4px; }
+  .readbox { display: inline-block; padding: 0 3px; color: #000; font-weight: bold; text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff, 1px 1px 0 #fff; border-radius: 3px; margin-right: 6px; }
+  .qbox { display: inline-block; padding: 0 6px; border: 3px solid #f07800; color: #f07800; font-weight: bold; border-radius: 2px; margin-right: 6px; }
   .spin { display: inline-block; width: 16px; height: 16px; border: 3px solid #e0c060; border-top-color: #7a5a00; border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -2px; margin-right: 6px; }
   @keyframes spin { to { transform: rotate(360deg); } }
   #pickKind { margin: 8px 0 4px; }
@@ -56,6 +58,8 @@
   #busy.on { display: block; }
   #picker { display: none; position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0,0,0,.45); z-index: 30; }
   #picker.on { display: block; }
+  #pickTop { display: flex; align-items: center; gap: 14px; }
+  #pickZoom { width: 120px; height: 120px; border-radius: 10px; border: 3px solid #f07800; flex: none; }
   #pickerBox { background: #fff; border-radius: 18px; max-width: 420px; margin: 12% auto 0; padding: 16px; width: 92%; }
   #pickerTitle { font-size: 18px; font-weight: bold; margin-bottom: 10px; }
   #pickerDigits button { width: 30%; margin: 1.5%; padding: 14px 0; font-size: 26px; font-weight: bold; border-radius: 12px; border: 2px solid #ddd; background: #faf9ff; font-family: inherit; }
@@ -242,6 +246,7 @@
 </div>
 
 <div id="result" class="screen">
+  <button class="back" id="resultBack">← Back</button>
   <div id="readAs" class="panel">
     <div class="txt" id="readAsTxt"></div>
     <button class="btn" id="readAsChange">Change</button>
@@ -307,7 +312,7 @@
 
 <div id="picker">
   <div id="pickerBox">
-    <div id="pickerTitle"></div>
+    <div id="pickTop"><canvas id="pickZoom" width="120" height="120"></canvas><div id="pickerTitle"></div></div>
     <div id="pickerDigits"></div>
     <div id="pickKind" class="chips"></div>
     <div class="row">

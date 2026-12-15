@@ -53,7 +53,7 @@
     buildPad(); setMsg(G.done ? 'Solved! 🎉' : '', 'good'); draw();
   }
   $('goPlay').onclick = showSetup;
-  $('playBack').onclick = function () { A.show('home'); };
+  $('playBack').onclick = function () { A.goBack('home'); };
   $('playOther').onclick = showSetup;
   $('playResume').onclick = showGame;
 

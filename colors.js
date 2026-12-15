@@ -246,7 +246,12 @@
   }
 
   /* Outline [start, end] whose evenly spaced box lines (`boxes`+1 of them)
-   * are strongest. */
+   * are strongest. The grid fills most of the board it's engraved in (the
+   * picture is the board, straightened), so the outline starts in the first
+   * fifth and ends in the last: a run of inner cell lines can look like evenly
+   * spaced box lines too (6 cells as "3 boxes of 2"), and chose a grid two
+   * thirds the board's size on IMG_6781 and on 5 of the 40 generated colour
+   * boards. */
   function bestLines(t, boxes) {
     var S = t.length, best = -1, res = null;
     function at(pos) {
@@ -254,8 +259,8 @@
       for (var k = Math.max(0, Math.round(pos) - 2); k <= Math.min(S - 1, Math.round(pos) + 2); k++) m = Math.max(m, t[k]);
       return m;
     }
-    for (var a = 0; a < S * 0.3; a++) {
-      for (var b = Math.ceil(S * 0.7); b < S; b++) {
+    for (var a = 0; a < S * 0.2; a++) {
+      for (var b = Math.ceil(S * 0.8); b < S; b++) {
         var sc = 0, wk = Infinity;
         for (var j = 0; j <= boxes; j++) { var v = at(a + (b - a) * j / boxes); sc += v; wk = Math.min(wk, v); }
         sc += wk * boxes; // every line should be there
