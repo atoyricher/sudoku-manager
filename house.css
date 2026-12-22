@@ -1,0 +1,236 @@
+/* house v0.1 · ~/projects/ux-manual/house · copy, don't edit here: change the kit and recopy.
+   Tokens and components from MANUAL.md sections 3-4. Targets Safari 12+ (old iPads):
+   no color-mix, no :has, no flex gap. An app sets its own --accent (and --accent-ink)
+   in its own stylesheet after this one; everything else should not need overriding. */
+
+:root {
+  --bg: #f5f4f0; --surface: #ffffff; --sunk: #ebe9e3;
+  --ink: #1d1d1b; --muted: #5f5c55; --line: #d6d2c8;
+  --accent: #1f5fa8; --accent-ink: #ffffff;
+  --good: #1e6b2f; --good-soft: #e1f2e4;
+  --warn: #954c00; --warn-soft: #fdf0dc;
+  --bad: #b42323; --bad-soft: #fbe4e4;
+  --focus: #1f5fa8;
+  --on-strong: #ffffff; /* text on a filled good/warn/bad/accent label */
+  --r: 10px; --tap: 44px;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .06), 0 4px 14px rgba(0, 0, 0, .06);
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, Helvetica, Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --fast: 150ms;
+  color-scheme: light dark;
+}
+/* Who uses it (MANUAL section 2): large = children or a phone at arm's length,
+   touch = phones and iPads (the default), pointer = adults on a laptop only. */
+:root[data-audience="large"] { --tap: 48px; }
+:root[data-audience="pointer"] { --tap: 32px; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161715; --surface: #22231f; --sunk: #1b1c19;
+    --ink: #ecebe6; --muted: #a8a59b; --line: #3a3a34;
+    --accent: #7fb0ec; --accent-ink: #0c1626;
+    --good: #5fd078; --good-soft: #15301c;
+    --warn: #ffad5c; --warn-soft: #3a2a12;
+    --bad: #ff7a70; --bad-soft: #3d1715;
+    --focus: #7fb0ec; --on-strong: #161715;
+    --shadow: none;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161715; --surface: #22231f; --sunk: #1b1c19;
+  --ink: #ecebe6; --muted: #a8a59b; --line: #3a3a34;
+  --accent: #7fb0ec; --accent-ink: #0c1626;
+  --good: #5fd078; --good-soft: #15301c;
+  --warn: #ffad5c; --warn-soft: #3a2a12;
+  --bad: #ff7a70; --bad-soft: #3d1715;
+  --focus: #7fb0ec; --on-strong: #161715;
+  --shadow: none;
+}
+
+/* Base */
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+  margin: 0; min-height: 100vh; min-height: 100dvh;
+  background: var(--bg); color: var(--ink); font: 16px/1.45 var(--font);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  -webkit-font-smoothing: antialiased;
+}
+h1 { font-size: 1.6rem; margin: 0 0 12px; }
+h2 { font-size: 1.25rem; margin: 0 0 10px; }
+h3 { font-size: 1rem; margin: 16px 0 8px; color: var(--muted); font-weight: 600; }
+p { margin: 0 0 10px; }
+a { color: var(--accent); }
+.muted { color: var(--muted); }
+.note { font-size: 14px; color: var(--muted); }
+.num { font-variant-numeric: tabular-nums; }
+.hidden { display: none !important; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+[tabindex="-1"]:focus { outline: none; } /* headings focused by the router, for screen readers only */
+
+/* Buttons: one .primary per screen. .small is tighter but still 44px tall (M3) */
+button, .btn {
+  font: inherit; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--r);
+  min-height: var(--tap); min-width: var(--tap); padding: 0 16px;
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+  display: inline-flex; align-items: center; justify-content: center; text-decoration: none;
+}
+button:active, .btn:active { transform: translateY(1px); }
+button:disabled { opacity: .5; cursor: default; transform: none; }
+.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.primary.big { min-height: 56px; padding: 0 28px; font-size: 1.1rem; }
+.primary.wide, .wide { display: flex; width: 100%; }
+.icon { font-size: 24px; padding: 0; width: var(--tap); }
+.ghost { background: transparent; border-color: transparent; color: var(--accent); }
+.danger { color: var(--bad); }
+button.small { padding: 0 10px; font-size: 15px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; margin: -4px; }
+.row > * { margin: 4px; }
+.row.fill > * { flex: 1 1 0; } /* sibling actions share the width equally */
+
+/* Inputs */
+input, select, textarea {
+  font: inherit; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--r);
+  min-height: var(--tap); padding: 8px 12px; max-width: 100%;
+}
+textarea { font-family: var(--mono); font-size: 15px; width: 100%; }
+/* Select: one of many (5+, or a list that changes). Native, so phones get their own picker. */
+select {
+  -webkit-appearance: none; appearance: none; padding-right: 40px; cursor: pointer;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: right 20px center, right 14px center; background-size: 6px 6px; background-repeat: no-repeat;
+}
+label.field { display: block; margin: 0 0 12px; }
+label.field > span { display: block; font-size: 15px; color: var(--muted); margin-bottom: 4px; }
+
+/* Segmented: 2-4 exclusive choices */
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; background: var(--surface); }
+.seg button { border: 0; border-radius: 0; background: transparent; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+
+/* Screens and the top bar: Back left, title centered, one action right */
+.screen { max-width: 760px; margin: 0 auto; padding: 8px 16px 32px; }
+.screen.wide-screen { max-width: 1200px; }
+.topbar { display: grid; grid-template-columns: minmax(var(--tap), 1fr) auto minmax(var(--tap), 1fr); align-items: center; min-height: 56px; margin-bottom: 8px; }
+.topbar h1, .topbar h2 { margin: 0; text-align: center; font-size: 1.15rem; }
+.topbar > :first-child { justify-self: start; }
+.topbar > :last-child { justify-self: end; }
+.back::before { content: "\2039"; font-size: 1.6em; line-height: 1; margin-right: 4px; }
+
+/* Action bar: the primary and secondaries pinned to the bottom when the work is taller than the phone (MANUAL section 5) */
+.actionbar { position: -webkit-sticky; position: sticky; bottom: 0; z-index: 10; background: var(--bg); border-top: 1px solid var(--line);
+  margin: 10px -16px 0; padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); }
+
+/* Cards and panels */
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: calc(var(--r) + 4px); padding: 16px; margin-bottom: 14px; box-shadow: var(--shadow); }
+
+/* Sheet: over the current screen; closes by X, outside tap, Escape, browser Back */
+.backdrop {
+  position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 50;
+  background: rgba(0, 0, 0, .45); display: flex; align-items: flex-start; justify-content: center;
+  padding: max(24px, env(safe-area-inset-top)) 12px 24px; overflow-y: auto;
+  -webkit-animation: house-fade var(--fast); animation: house-fade var(--fast);
+}
+.sheet { width: 100%; max-width: 640px; background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 8px 18px 20px; }
+.sheet .topbar { min-height: 48px; }
+.sheet .actions { margin-top: 16px; }
+
+/* Menu: a short list of actions behind one button (e.g. "⋯"). Closes by choosing, Escape, outside tap, Back. */
+.menuwrap { position: relative; display: inline-block; }
+.menu { position: absolute; right: 0; top: 100%; margin-top: 4px; z-index: 20; min-width: 260px; max-width: 86vw;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 4px 0; box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+.menu.left { right: auto; left: 0; }
+.menu > button, .menu > a { display: flex; width: 100%; justify-content: flex-start; border: 0; border-radius: 0; background: transparent; padding: 0 16px; text-align: left; }
+.menu > button:hover, .menu > button:focus { background: var(--sunk); }
+.menu > hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+.menu > .danger { color: var(--bad); background: transparent; }
+@-webkit-keyframes house-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes house-fade { from { opacity: 0; } to { opacity: 1; } }
+
+/* Message line: reserved so nothing jumps; words always, color second */
+.msg { min-height: 1.5em; margin: 10px 0; }
+.msg.good { color: var(--good); } .msg.warn { color: var(--warn); } .msg.bad { color: var(--bad); font-weight: 600; }
+
+/* Busy: spinner plus words, shown after 300 ms by house.busy() */
+.busy { display: flex; align-items: center; color: var(--muted); min-height: var(--tap); }
+.spinner { width: 22px; height: 22px; margin-right: 10px; flex: none; border-radius: 50%; border: 3px solid var(--line); border-top-color: var(--accent); -webkit-animation: house-spin .8s linear infinite; animation: house-spin .8s linear infinite; }
+@-webkit-keyframes house-spin { to { -webkit-transform: rotate(360deg); } }
+@keyframes house-spin { to { transform: rotate(360deg); } }
+
+/* Callouts */
+.hint { background: var(--good-soft); color: var(--ink); border-left: 4px solid var(--good); border-radius: var(--r); padding: 10px 14px; margin: 10px 0; }
+.caution { background: var(--warn-soft); border-left: 4px solid var(--warn); border-radius: var(--r); padding: 10px 14px; margin: 10px 0; }
+.problem { background: var(--bad-soft); border-left: 4px solid var(--bad); border-radius: var(--r); padding: 10px 14px; margin: 10px 0; }
+
+/* Legend: next to any view with marks; examples drawn as marks, not fake values */
+.legend { display: flex; flex-wrap: wrap; margin: 8px -6px; font-size: 15px; }
+.legend > span { display: inline-flex; align-items: center; margin: 4px 6px; }
+.legend .key { display: inline-block; width: 18px; height: 18px; margin-right: 6px; border-radius: 4px; flex: none; }
+
+/* Status tag: color plus a word, never color alone */
+.tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 14px; font-weight: 600; border: 1px solid currentColor; }
+.tag.good { color: var(--good); background: var(--good-soft); }
+.tag.warn { color: var(--warn); background: var(--warn-soft); }
+.tag.bad { color: var(--bad); background: var(--bad-soft); }
+
+/* Assumed value (M8): shown where used, labeled, changeable in place */
+.assumed { display: inline-flex; align-items: center; flex-wrap: wrap; }
+.assumed .val { margin-left: .35em; font-weight: 600; border-bottom: 2px dashed var(--warn); }
+.assumed .why { margin: 0 8px; font-size: 14px; color: var(--warn); font-weight: 600; }
+
+/* Avatars and player chips */
+.av {
+  --s: 32px; display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: var(--s); height: var(--s); border-radius: 50%; background: var(--av, var(--accent)); color: #fff;
+  overflow: hidden; vertical-align: middle; font-weight: 700; font-size: 13px; font-size: max(13px, calc(var(--s) * .42)); line-height: 1;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, .3);
+}
+.av img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.av.add { background: transparent; color: var(--muted); border: 2px dashed var(--muted); text-shadow: none; font-weight: 400; }
+.chips { display: flex; flex-wrap: wrap; margin: 4px -4px; }
+.chip {
+  display: inline-flex; flex-direction: column; align-items: center; width: 80px; margin: 4px;
+  padding: 8px 4px; background: transparent; border: 3px solid transparent; border-radius: 14px; min-height: var(--tap);
+}
+.chip .av { --s: 48px; margin-bottom: 4px; }
+.chip .name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+.chip[aria-pressed="true"] { border-color: var(--accent); background: var(--surface); }
+
+/* Score table */
+table.board { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+table.board th { font-size: 14px; font-weight: 600; color: var(--muted); text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+table.board td { padding: 8px; border-bottom: 1px solid var(--line); }
+table.board td.n, table.board th.n { text-align: right; }
+table.board tr.me td { background: var(--sunk); font-weight: 600; }
+
+/* Empty state */
+.empty { text-align: center; color: var(--muted); padding: 32px 16px; }
+.empty button { margin-top: 12px; }
+
+/* A wide table on a phone scrolls inside its box, not the whole page (M2).
+   Give the box tabindex="0", role="region" and an aria-label so keyboards can scroll it. */
+.scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; }
+
+/* Breaks (MANUAL section 5): under 600 phone; 600 sheets become a centered box;
+   900 two parts side by side (.cols, .split); 1200 widths capped, nothing new. */
+.cols { display: grid; grid-template-columns: 1fr; grid-gap: 14px; }
+.split { display: grid; grid-template-columns: 1fr; grid-gap: 16px; }
+@media (min-width: 600px) {
+  .backdrop { align-items: center; }
+}
+@media (min-width: 900px) {
+  .cols { grid-template-columns: 1fr 1fr; }
+  .split { grid-template-columns: 320px 1fr; align-items: start; }
+  .split > .panel { position: -webkit-sticky; position: sticky; top: 8px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { -webkit-animation-duration: 1ms !important; animation-duration: 1ms !important; animation-iteration-count: 1 !important; transition-duration: 1ms !important; scroll-behavior: auto !important; }
+  .spinner { -webkit-animation: house-spin 2.4s linear infinite !important; animation: house-spin 2.4s linear infinite !important; }
+}
+@media print {
+  .topbar button, .backdrop, .busy { display: none !important; }
+  body { background: #fff; color: #000; }
+}

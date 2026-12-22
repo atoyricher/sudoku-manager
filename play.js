@@ -17,44 +17,54 @@
   }
 
   // ------------------------------------------------------------ settings
+  // Size, how hard and Help are chosen before the game, not in it.
   function helping() { return store.get('playHelp') === 'help'; } // On my own is the default (D42)
-  var helpSels = document.querySelectorAll('.playHelp');
   function syncHelp() {
-    for (var i = 0; i < helpSels.length; i++) helpSels[i].value = helping() ? 'help' : 'own';
-    $('playHelpRow').style.display = helping() ? '' : 'none';
+    A.chipSet('playHelp', helping() ? 'help' : 'own');
+    $('helpNote').innerHTML = helping() ? 'With help: wrong numbers turn red, and Hint and Check are there.' : 'On my own: no marks until the board is full.';
   }
-  for (var h = 0; h < helpSels.length; h++) {
-    helpSels[h].onchange = function () {
-      store.set('playHelp', this.value);
-      syncHelp(); setMsg(''); if (G) draw();
-    };
-  }
-  if (store.get('playSize')) $('playSize').value = store.get('playSize');
+  A.chipWire('playHelp', function (v) { store.set('playHelp', v); syncHelp(); });
+  var playSize = store.get('playSize') || '9';
+  A.chipSet('playSize', playSize);
+  A.chipWire('playSize', function (v) { playSize = v; store.set('playSize', v); });
   if (store.get('playLevel')) $('playLevel').value = store.get('playLevel');
   function levelLabel() { $('playLevelName').innerHTML = A.LEVEL_NAMES[+$('playLevel').value - 1]; }
   $('playLevel').oninput = $('playLevel').onchange = function () { levelLabel(); store.set('playLevel', this.value); };
-  $('playSize').onchange = function () { store.set('playSize', this.value); };
   levelLabel();
   syncHelp();
 
   // ------------------------------------------------------------ screens
-  function describe(g) { return A.LEVEL_NAMES[(g.level || 3) - 1] + ', ' + g.n + ' × ' + g.n; }
-  function showSetup() {
-    $('playSetup').style.display = ''; $('playGame').style.display = 'none';
-    var r = $('playResume');
-    if (unfinished()) { r.style.display = ''; r.innerHTML = 'Carry on (' + describe(G) + ')'; } else r.style.display = 'none';
-    A.show('play');
-  }
+  function describe(g) { return A.LEVEL_NAMES[(g.level || 3) - 1] + ' · ' + g.n + ' × ' + g.n; }
+  function left(g) { var k = 0; for (var i = 0; i < g.n * g.n; i++) if (!(g.givens[i] || g.entries[i])) k++; return k; }
+  /* Set up: the saved game (if any) as Carry on, above the choices. */
+  A.showHooks.play = function () {
+    var on = unfinished();
+    $('resumeCard').classList.toggle('hidden', !on);
+    if (on) $('resumeText').innerHTML = 'Your game: ' + describe(G) + ', ' + left(G) + ' left';
+  };
   function showGame() {
-    $('playSetup').style.display = 'none'; $('playGame').style.display = '';
-    A.show('play');
-    sel = -1; notesMode = false;
-    $('playInfo').innerHTML = describe(G) + '.';
-    buildPad(); setMsg(G.done ? 'Solved! 🎉' : '', 'good'); draw();
+    if (G.done) { showSolved(); return; }
+    A.show('game');
   }
-  $('goPlay').onclick = showSetup;
+  A.showHooks.game = function () {
+    if (!G) return;
+    sel = -1; notesMode = false;
+    $('playInfo').innerHTML = '<b>' + describe(G) + '</b> <span class="tag ' + (helping() ? 'good">With help' : '">On my own') + '</span>';
+    $('playHint').classList.toggle('hidden', !helping());
+    $('playCheck').classList.toggle('hidden', !helping());
+    buildPad(); setMsg(''); draw();
+  };
+  function showSolved() { A.show('solved'); }
+  A.showHooks.solved = function () {
+    if (!G) return;
+    $('solvedInfo').innerHTML = '<b>' + describe(G) + '</b> · ' + (helping() ? 'With help' : 'On my own');
+    draw($('solvedCanvas'));
+  };
+  $('goPlay').onclick = function () { A.show('play'); };
   $('playBack').onclick = function () { A.goBack('home'); };
-  $('playOther').onclick = showSetup;
+  $('gameBack').onclick = function () { A.goBack('play'); };
+  $('solvedBack').onclick = function () { A.goBack('play'); };
+  $('solvedHome').onclick = function () { A.goBack('home'); };
   $('playResume').onclick = showGame;
 
   function start(p) {
@@ -65,13 +75,20 @@
           entries: entries, notes: notes, marked: {}, done: false };
     save(); showGame();
   }
-  $('playNew').onclick = function () {
-    var b = this; b.disabled = true; b.innerHTML = 'Making it…';
+  function newGame(b, n, level, label) {
+    b.disabled = true; b.innerHTML = 'Making it…';
     setTimeout(function () {
-      var p = L.generate(+$('playSize').value, +$('playLevel').value);
-      b.disabled = false; b.innerHTML = 'New puzzle';
+      var p = L.generate(n, level);
+      b.disabled = false; b.innerHTML = label;
       start(p);
     }, 30);
+  }
+  $('playNew').onclick = function () { newGame(this, +playSize, +$('playLevel').value, '▶️ Play'); };
+  $('playAgain').onclick = function () { newGame(this, G.n, G.level || 2, '▶️ Play again'); };
+  $('playHarder').onclick = function () {
+    var lv = Math.min(5, (G.level || 2) + 1);
+    $('playLevel').value = lv; store.set('playLevel', String(lv)); levelLabel();
+    newGame(this, G.n, lv, 'Harder');
   };
   $('makePlayBtn').onclick = function () { var m = A.made(); if (m) start(m); };
 
@@ -79,24 +96,25 @@
   function value(i) { return G.givens[i] || G.entries[i]; }
   function grid() { var c = []; for (var i = 0; i < G.n * G.n; i++) c.push(value(i)); return c; }
   function geo() { return L.geometry(G.n, G.br, G.bc); }
-  function setMsg(text, kind) { var m = $('playMsg'); m.innerHTML = text; m.className = text ? kind : ''; }
+  function setMsg(text, kind) { var m = $('playMsg'); m.innerHTML = text || 'Saved as you go.'; m.className = text ? kind : 'muted'; }
 
   function buildPad() {
+    // Numbers then Erase, in rows of up to five so each key is big enough to hit.
+    var keys = G.n + 1, per = keys <= 5 ? keys : Math.ceil(keys / 2), w = 'width:calc(' + (100 / per).toFixed(3) + '% - 8px)';
     var html = '';
-    for (var v = 1; v <= G.n; v++) html += '<button data-v="' + v + '">' + A.sym(v) + '</button>';
+    for (var v = 1; v <= G.n; v++) html += '<button data-v="' + v + '" style="' + w + '">' + A.sym(v) + '</button>';
+    html += '<button data-v="0" aria-label="Erase" style="' + w + '">⌫</button>';
     $('playPad').innerHTML = html;
-    $('playNotes').innerHTML = '✏️ Notes: off'; $('playNotes').className = 'btn';
+    $('playNotes').setAttribute('aria-pressed', 'false');
   }
   $('playPad').onclick = function (e) {
     var v = e.target.getAttribute && e.target.getAttribute('data-v');
-    if (v) put(+v);
+    if (v !== null && v !== undefined && v !== '') put(+v);
   };
   $('playNotes').onclick = function () {
     notesMode = !notesMode;
-    this.innerHTML = '✏️ Notes: ' + (notesMode ? 'on' : 'off');
-    this.className = notesMode ? 'btn on' : 'btn';
+    this.setAttribute('aria-pressed', notesMode ? 'true' : 'false');
   };
-  $('playErase').onclick = function () { put(0); };
 
   function put(v) {
     if (!G || G.done || sel < 0 || G.givens[sel]) return;
@@ -117,7 +135,7 @@
     var N = G.n * G.n, wrong = 0, i;
     for (i = 0; i < N; i++) if (!value(i)) return;
     for (i = 0; i < N; i++) if (value(i) !== G.solution[i]) { G.marked[i] = true; wrong++; }
-    if (!wrong) { G.done = true; sel = -1; setMsg('Solved! 🎉', 'good'); }
+    if (!wrong) { G.done = true; sel = -1; save(); showSolved(); }
     else setMsg('Not quite: ' + wrong + (wrong === 1 ? ' square isn\'t right yet. It\'s' : ' squares aren\'t right yet. They\'re') + ' marked red.', 'bad');
   }
 
@@ -148,7 +166,8 @@
     sel = row * G.n + col; draw();
   };
 
-  function draw() {
+  function draw(target) {
+    var cv = target || $('playCanvas'), solvedView = !!target;
     var n = G.n, N = n * n, i, k;
     var cssW = Math.min(cv.parentNode.clientWidth || 340, 700), dpr = window.devicePixelRatio || 1;
     cv.width = Math.round(cssW * dpr); cv.height = Math.round(cssW * dpr);
@@ -157,8 +176,8 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     var size = cssW - 2 * PAD, cell = size / n, g = geo(), cells = grid();
     var clash = {}, peer = {};
-    if (helping()) L.duplicatePairs(g, cells).forEach(function (p) { clash[p[0]] = clash[p[1]] = true; });
-    if (sel >= 0) g.peers[sel].forEach(function (p) { peer[p] = true; });
+    if (helping() && !solvedView) L.duplicatePairs(g, cells).forEach(function (p) { clash[p[0]] = clash[p[1]] = true; });
+    if (sel >= 0 && !solvedView) g.peers[sel].forEach(function (p) { peer[p] = true; });
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cssW, cssW);
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     var font = 'Helvetica, Arial, sans-serif';
@@ -192,10 +211,11 @@
       ctx.lineWidth = i % G.bc === 0 ? 3 : 1;
       ctx.beginPath(); ctx.moveTo(PAD + i * cell, PAD); ctx.lineTo(PAD + i * cell, PAD + size); ctx.stroke();
     }
-    // grey out numbers already placed n times
+    if (solvedView) return;
+    // gray out numbers already placed n times
     var count = {}, btns = $('playPad').getElementsByTagName('button');
     for (i = 0; i < N; i++) if (cells[i]) count[cells[i]] = (count[cells[i]] || 0) + 1;
-    for (k = 0; k < btns.length; k++) btns[k].className = count[k + 1] >= n ? 'done' : '';
+    for (k = 0; k < n; k++) btns[k].className = count[k + 1] >= n ? 'done' : '';
   }
-  window.addEventListener('resize', function () { if (G && $('playGame').style.display !== 'none') draw(); });
+  window.addEventListener('resize', function () { if (G && $('game').className.indexOf('on') >= 0) draw(); });
 })();

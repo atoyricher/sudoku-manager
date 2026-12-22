@@ -1,5 +1,5 @@
 {
-  "name": "Sudoku Manager",
+  "name": "Sudoku Helper",
   "short_name": "Sudoku",
   "start_url": "./index.html",
   "display": "standalone",
